@@ -255,12 +255,101 @@ AI.analyze = async function (photo) {
       });
     } catch (e) { console.warn(e); }
   }
+  if (photo.alpha && PB.REFINE.on) { try { PB.refineMatte(photo); } catch (e) { console.warn('refine failed', e); } }
   try {
     const res = AI.face.detect(raw);
     photo.faces = (res.faceLandmarks || []).map((l) => l.map((p) => ({ x: p.x * W, y: p.y * H })));
   } catch (e) { console.warn(e); photo.faces = []; }
   photo.analyzed = true;
 };
+
+// ---------------------------------------------------------------- 테두리 정밀 처리 (찍은 뒤 한 번)
+// ① 경계 다듬기: 원본 사진의 밝기 경계를 참고해 반투명한 테두리만 다시 맞춤 (guided filter, He et al.)
+// ② 머리카락 사이 원래 방 색 걷어내기: Fast Multi-Level Foreground Estimation (Germer et al., pymatting 방식)
+PB.REFINE = { on: true };
+function boxMean(x, W, H, r) { return blurF(x, W, H, r, 1); }
+function guidedAlpha(px, A, W, H) {
+  const n = W * H, I = new Float32Array(n);
+  for (let i = 0; i < n; i++) I[i] = (0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2]) / 255;
+  const r = Math.max(2, Math.round(W / 420)), eps = 1.5e-3;
+  const IP = new Float32Array(n), II = new Float32Array(n);
+  for (let i = 0; i < n; i++) { IP[i] = I[i] * A[i]; II[i] = I[i] * I[i]; }
+  const mI = boxMean(I, W, H, r), mP = boxMean(A, W, H, r), mIP = boxMean(IP, W, H, r), mII = boxMean(II, W, H, r);
+  const ca = IP, cb = II;   // 메모리 재사용
+  for (let i = 0; i < n; i++) {
+    const a = (mIP[i] - mI[i] * mP[i]) / (mII[i] - mI[i] * mI[i] + eps);
+    ca[i] = a; cb[i] = mP[i] - a * mI[i];
+  }
+  const ma = boxMean(ca, W, H, r), mb = boxMean(cb, W, H, r);
+  // 반투명한 테두리 근처에서만 바꿈 (꽉 찬 몸·배경은 그대로)
+  const unc = new Float32Array(n);
+  for (let i = 0; i < n; i++) unc[i] = A[i] > 0.03 && A[i] < 0.97 ? 1 : 0;
+  const band = blurF(unc, W, H, r * 2, 2);
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    let q = ma[i] * I[i] + mb[i]; q = q < 0 ? 0 : q > 1 ? 1 : q;
+    const w = Math.min(1, band[i] * 3) * 0.75;
+    out[i] = A[i] + (q - A[i]) * w;
+  }
+  return out;
+}
+function resizeNN(src, sw, sh, ch, dw, dh) {
+  const out = new Float32Array(dw * dh * ch);
+  for (let y = 0; y < dh; y++) {
+    const sy = Math.min(sh - 1, Math.floor((y * sh) / dh));
+    for (let x = 0; x < dw; x++) {
+      const sx = Math.min(sw - 1, Math.floor((x * sw) / dw)), si = (sy * sw + sx) * ch, di = (y * dw + x) * ch;
+      for (let c = 0; c < ch; c++) out[di + c] = src[si + c];
+    }
+  }
+  return out;
+}
+function estimateFG(px, A0, W0, H0) {
+  const n0 = W0 * H0, img0 = new Float32Array(n0 * 3);
+  for (let i = 0; i < n0; i++) { img0[i * 3] = px[i * 4] / 255; img0[i * 3 + 1] = px[i * 4 + 1] / 255; img0[i * 3 + 2] = px[i * 4 + 2] / 255; }
+  const levels = Math.ceil(Math.log2(Math.max(W0, H0))), reg = 1e-5, gw = 1;
+  let F = new Float32Array(3), B = new Float32Array(3), pw = 1, ph = 1;
+  for (let lv = 0; lv <= levels; lv++) {
+    const w = Math.max(1, Math.round(Math.pow(W0, lv / levels))), h = Math.max(1, Math.round(Math.pow(H0, lv / levels)));
+    const img = lv === levels ? img0 : resizeNN(img0, W0, H0, 3, w, h);
+    const al = lv === levels ? A0 : resizeNN(A0, W0, H0, 1, w, h);
+    F = resizeNN(F, pw, ph, 3, w, h); B = resizeNN(B, pw, ph, 3, w, h); pw = w; ph = h;
+    const iters = w <= 32 && h <= 32 ? 10 : 2;
+    for (let it = 0; it < iters; it++) {
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const i = y * w + x, a0 = al[i], a1 = 1 - a0;
+        let a00 = a0 * a0, a01 = a0 * a1, a11 = a1 * a1;
+        const I0 = img[i * 3], I1 = img[i * 3 + 1], I2 = img[i * 3 + 2];
+        let f0 = a0 * I0, f1 = a0 * I1, f2 = a0 * I2, b0 = a1 * I0, b1 = a1 * I1, b2 = a1 * I2;
+        for (let d = 0; d < 4; d++) {
+          const x2 = d === 0 ? (x > 0 ? x - 1 : 0) : d === 1 ? (x < w - 1 ? x + 1 : x) : x;
+          const y2 = d === 2 ? (y > 0 ? y - 1 : 0) : d === 3 ? (y < h - 1 ? y + 1 : y) : y;
+          const j = y2 * w + x2, da = reg + gw * Math.abs(a0 - al[j]);
+          a00 += da; a11 += da;
+          f0 += da * F[j * 3]; f1 += da * F[j * 3 + 1]; f2 += da * F[j * 3 + 2];
+          b0 += da * B[j * 3]; b1 += da * B[j * 3 + 1]; b2 += da * B[j * 3 + 2];
+        }
+        const inv = 1 / (a00 * a11 - a01 * a01), k = i * 3;
+        let v;
+        v = inv * (a11 * f0 - a01 * b0); F[k] = v < 0 ? 0 : v > 1 ? 1 : v;
+        v = inv * (a11 * f1 - a01 * b1); F[k + 1] = v < 0 ? 0 : v > 1 ? 1 : v;
+        v = inv * (a11 * f2 - a01 * b2); F[k + 2] = v < 0 ? 0 : v > 1 ? 1 : v;
+        v = inv * (a00 * b0 - a01 * f0); B[k] = v < 0 ? 0 : v > 1 ? 1 : v;
+        v = inv * (a00 * b1 - a01 * f1); B[k + 1] = v < 0 ? 0 : v > 1 ? 1 : v;
+        v = inv * (a00 * b2 - a01 * f2); B[k + 2] = v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+    }
+  }
+  return F;
+}
+PB.refineMatte = function (photo) {
+  if (!photo.alpha) return;
+  const raw = photo.raw, W = raw.width, H = raw.height;
+  const px = raw.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+  photo.alpha = guidedAlpha(px, photo.alpha, W, H);
+  photo.fg = estimateFG(px, photo.alpha, W, H);
+};
+
 
 // ---------------------------------------------------------------- 얼굴 기준점 (MediaPipe 478)
 const FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
@@ -501,7 +590,7 @@ function warpFaces(cv, faces, lv) {
 
 // ---- 합성: 스튜디오 조명 배경 + 사람 색 맞추기 + 가장자리 다듬기 + 빛 번짐 + 그림자 + 공통 질감
 // (opts는 비교 시험용. 평소엔 전부 켜짐)
-PB.COMPOSE_OPTS = { studio: true, harmonize: true, edge: true };
+PB.COMPOSE_OPTS = { studio: true, harmonize: true, edge: true, tint: false, wrap: 'hair', paper: true };
 function compositeSolid(base, photo, color) {
   const O = PB.COMPOSE_OPTS;
   const W = base.width, H = base.height, n = W * H;
@@ -529,17 +618,34 @@ function compositeSolid(base, photo, color) {
     const gray = (sr + sg + sb) / 3, k = 0.5, clamp = (v) => Math.min(1.12, Math.max(0.9, v));
     gR = clamp(1 + (gray / sr - 1) * k); gG = clamp(1 + (gray / sg - 1) * k); gB = clamp(1 + (gray / sb - 1) * k);
     const lum = 0.299 * cr + 0.587 * cg + 0.114 * cb;
-    tR = (cr - lum) * 0.05; tG = (cg - lum) * 0.05; tB = (cb - lum) * 0.05;
+    if (O.tint !== false) { tR = (cr - lum) * 0.05; tG = (cg - lum) * 0.05; tB = (cb - lum) * 0.05; }
   }
   const lift = O.harmonize ? 0.25 : 0;
 
   // 빛 번짐 · 그림자용
   const inv = new Float32Array(n);
   for (let i = 0; i < n; i++) inv[i] = 1 - A[i];
-  const wrap = blurF(inv, W, H, W * 0.012);
+  const thin = O.wrap === 'thin', hairOnly = O.wrap === 'hair';
+  const wrap = blurF(inv, W, H, W * (thin ? 0.0035 : 0.012));
   const sh = new Float32Array(n), shift = Math.round(H * 0.012);
   for (let y = shift; y < H; y++) sh.set(A.subarray((y - shift) * W, (y - shift + 1) * W), y * W);
   const shadow = blurF(sh, W, H, W * 0.035);
+  let wide = null, tex = null;
+  if (O.paper) {
+    // 정면 플래시가 사람 뒤 배경지에 만드는 넓고 부드러운 그림자
+    const sh2 = new Float32Array(n), dy2 = Math.round(H * 0.025), dx2 = Math.round(W * 0.008);
+    for (let y = dy2; y < H; y++) for (let x = dx2; x < W; x++) sh2[y * W + x] = A[(y - dy2) * W + (x - dx2)];
+    wide = blurF(sh2, W, H, W * 0.06);
+    // 종이·천 결: 아주 옅은 얼룩(큰 결 + 잔 결)
+    const tw = Math.ceil(W / 6), th = Math.ceil(H / 6), t1 = new Float32Array(tw * th), t2 = new Float32Array(tw * th);
+    for (let i = 0; i < t1.length; i++) { t1[i] = Math.random(); t2[i] = Math.random(); }
+    const big = blurF(t1, tw, th, tw / 14, 3), small = blurF(t2, tw, th, 1, 2);
+    tex = new Float32Array(n);
+    for (let y = 0; y < H; y++) {
+      const ty = Math.min(th - 1, (y / 6) | 0);
+      for (let x = 0; x < W; x++) { const k = ty * tw + Math.min(tw - 1, (x / 6) | 0); tex[y * W + x] = (big[k] - 0.5) * 3.2 + (small[k] - 0.5) * 1.2; }
+    }
+  }
 
   const out = newCanvas(W, H), og = out.getContext('2d');
   const id = og.createImageData(W, H), d = id.data;
@@ -551,7 +657,8 @@ function compositeSolid(base, photo, color) {
       // 1) 배경: 같은 색이지만 가운데는 살짝 밝고 가장자리는 살짝 어둡게 (스튜디오 배경지 느낌)
       let f = 1;
       if (O.studio) { const dx = (x - cx) * rx, r2 = dx * dx + dy * dy; f = 1.05 - 0.17 * r2; f = f < 0.8 ? 0.8 : f; }
-      const shd = 1 - 0.1 * shadow[i] * (1 - a);
+      if (O.paper) f *= (1.03 - 0.08 * (y / H)) * (1 + 0.016 * tex[i]);
+      const shd = 1 - (0.1 * shadow[i] + (O.paper ? 0.17 * wide[i] : 0)) * (1 - a);
       const br = cr * f * shd, bgc = cg * f * shd, bb = cb * f * shd;
       if (a <= 0.001) {
         const nz = (Math.random() - 0.5) * 4;
@@ -571,7 +678,8 @@ function compositeSolid(base, photo, color) {
         g += lift * g * (255 - g) / 255 * (1 - g / 255);
         b += lift * b * (255 - b) / 255 * (1 - b / 255);
       }
-      const lw = a * wrap[i] * (O.edge ? 0.5 : 0.42);
+      // hair: 반투명한 곳(머리카락 끝)에만 배경빛을 섞고, 꽉 찬 피부는 그대로
+      const lw = hairOnly ? a * wrap[i] * 0.55 * (1 - smooth01(0.55, 0.97, a)) : a * wrap[i] * (thin ? 0.22 : O.edge ? 0.5 : 0.42);
       r += (br - r) * lw; g += (bgc - g) * lw; b += (bb - b) * lw;
       const nz = (Math.random() - 0.5) * 4;
       d[o] = r * a + br * (1 - a) + nz;

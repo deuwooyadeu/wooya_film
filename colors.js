@@ -108,9 +108,15 @@ function scaled(src, w, h) {
   g.imageSmoothingQuality = 'high'; g.drawImage(src, 0, 0, c.width, c.height);
   return c;
 }
+PB.TONE_OPTS = { neutralGlow: true };
 function glow(canvas, amount) {
   const w = canvas.width, h = canvas.height;
   const small = scaled(scaled(canvas, w / 4, h / 4), w / 16, h / 16);
+  if (PB.TONE_OPTS.neutralGlow) {
+    const sg = small.getContext('2d', { willReadFrequently: true }), im = sg.getImageData(0, 0, small.width, small.height), d = im.data;
+    for (let i = 0; i < d.length; i += 4) { const y = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]; d[i] = d[i + 1] = d[i + 2] = y; }
+    sg.putImageData(im, 0, 0);
+  }
   const g = canvas.getContext('2d');
   g.save(); g.globalCompositeOperation = 'screen'; g.globalAlpha = amount;
   g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high'; g.drawImage(small, 0, 0, w, h); g.restore();
