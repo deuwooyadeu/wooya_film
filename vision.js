@@ -60,7 +60,7 @@ AI.load = function () {
     try { AI.face.detect(warm); } catch (e) { /* 무시 */ }
     AI.state = 'ready'; notify();
     step('AI준비끝');
-    loadMatte().then(() => { if (AI.matte !== 'ready') AI.need('still'); });
+    loadMatte().then(() => { if (AI.matte !== 'ready' && !PB.usesBig()) AI.need('still'); });   // 큰 AI만 쓰는 아이폰은 메모리 아끼려고 안 받음
   })().catch((e) => { console.warn('AI load failed', e); AI.state = 'error'; notify(); });
   return AI.promise;
 };
@@ -80,7 +80,8 @@ AI.need = function (which) {
 };
 function loadMatte() {
   if (AI.mattePromise) return AI.mattePromise;
-  if (!('gpu' in navigator) || SAFE >= 1) { AI.matte = 'unsupported'; return (AI.mattePromise = Promise.resolve()); }
+  const eng = PB.MATTE_OPTS && PB.MATTE_OPTS.engine;
+  if (!('gpu' in navigator) || !(eng === 'rvm' || eng === 'vote')) { AI.matte = 'unsupported'; return (AI.mattePromise = Promise.resolve()); }
   AI.matte = 'loading';
   step('정밀분리받는중');
   AI.mattePromise = (async () => {
@@ -97,10 +98,10 @@ function loadMatte() {
   })().catch((e) => { console.warn('RVM failed, using MediaPipe', e); AI.matte = 'error'; });
   return AI.mattePromise;
 }
-async function runRVM(cv, iters = 2) {
+async function runRVM(cv, iters = 2, ds = 0.5) {
   const px = cv.getContext('2d').getImageData(0, 0, cv.width, cv.height);
   const src = tf.tidy(() => tf.browser.fromPixels(px).toFloat().div(255).expandDims(0));
-  const dsr = tf.scalar(0.5);
+  const dsr = tf.scalar(ds);
   let rec = [tf.scalar(0), tf.scalar(0), tf.scalar(0), tf.scalar(0)], fgr = null, pha = null;
   for (let i = 0; i < iters; i++) {
     const out = await AI.rvm.executeAsync(
@@ -233,9 +234,23 @@ AI.analyze = async function (photo) {
   const raw = photo.raw, W = raw.width, H = raw.height;
   if (AI.matte === 'loading') await Promise.race([AI.mattePromise, new Promise((r) => setTimeout(r, 15000))]);
   photo.alpha = null; photo.fg = null;
-  if (AI.matte === 'ready') {
+  const engine = (PB.MATTE_OPTS && PB.MATTE_OPTS.engine) || 'rvm';
+  if (engine === 'vote' || PB.BIG_MODELS[engine]) {
     try {
-      const { alpha, fg } = await runRVM(raw, 2);
+      const big = await AI.runBig(engine === 'vote' ? 'ormbg' : engine, raw);
+      photo.alpha = big; photo.engine = engine;
+      if (engine === 'vote') await voteMatte(photo, big);
+    } catch (e) {
+      console.warn('big model failed, using RVM', e); photo.alpha = null;
+      step('큰AI실패');
+      PB.MATTE_OPTS.engine = 'rvm';
+      if (AI.matte === 'unsupported' && 'gpu' in navigator) { AI.mattePromise = null; await loadMatte(); }
+    }
+  }
+  if (!photo.alpha && AI.matte === 'ready') {
+    try {
+      const MO = PB.MATTE_OPTS || {};
+      const { alpha, fg } = await runRVM(raw, MO.iters || 2, MO.ds || 0.5);
       if (alpha.length === W * H) {
         for (let i = 0; i < alpha.length; i++) { const v = (alpha[i] - 0.02) / 0.96; alpha[i] = v < 0 ? 0 : v > 1 ? 1 : v; }
         photo.alpha = alpha; photo.fg = fg;
@@ -255,6 +270,8 @@ AI.analyze = async function (photo) {
       });
     } catch (e) { console.warn(e); }
   }
+  if (photo.alpha && PB.MATTE_OPTS && PB.MATTE_OPTS.decisive) { try { await PB.decisiveMatte(photo); } catch (e) { console.warn('decisive failed', e); } }
+  if (photo.alpha && PB.MATTE_OPTS && PB.MATTE_OPTS.gaps) { try { await PB.fixGaps(photo); } catch (e) { console.warn('gap fix failed', e); } }
   if (photo.alpha && PB.REFINE.on) { try { PB.refineMatte(photo); } catch (e) { console.warn('refine failed', e); } }
   try {
     const res = AI.face.detect(raw);
@@ -267,6 +284,215 @@ AI.analyze = async function (photo) {
 // ① 경계 다듬기: 원본 사진의 밝기 경계를 참고해 반투명한 테두리만 다시 맞춤 (guided filter, He et al.)
 // ② 머리카락 사이 원래 방 색 걷어내기: Fast Multi-Level Foreground Estimation (Germer et al., pymatting 방식)
 PB.REFINE = { on: true };
+// ---------------------------------------------------------------- 틈 찾기 (팔과 몸 사이, 손가락 사이 등)
+// RVM이 사람으로 잘못 채운 틈을, ① 두 번째 AI(MediaPipe)도 '배경'이라 하고 ② 색이 주변 원래 배경과 같을 때만 배경으로 바꿈
+PB.MATTE_OPTS = { ds: 0.5, iters: 2, gaps: false, decisive: false, engine: 'rvm' };
+PB.IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+(function () {
+  const q = new URLSearchParams(location.search).get('engine');
+  // 갤럭시·컴퓨터: 큰 AI(ormbg)+RVM+MediaPipe 투표 → 튕기면 큰 AI만 → 그래도 튕기면 MediaPipe만
+  // 아이폰·아이패드: 메모리가 빠듯해서 큰 AI 하나만 → 튕기면 예전 AI(RVM) → 그래도 튕기면 MediaPipe만
+  const ladder = PB.IS_IOS ? ['ormbg', 'rvm', 'mp'] : ['vote', 'ormbg', 'mp'];
+  PB.MATTE_OPTS.engine = q || (!('gpu' in navigator) ? 'mp' : ladder[Math.min(SAFE, 2)]);
+})();
+PB.usesBig = () => PB.MATTE_OPTS.engine === 'vote' || !!PB.BIG_MODELS[PB.MATTE_OPTS.engine];
+// ---------------------------------------------------------------- 세 AI 투표 (큰 AI · RVM · MediaPipe)
+// 큰 AI 결과를 기본으로 두고, ① 나머지 둘이 모두 '확실히 배경'이라는 곳은 배경으로(틈에 남은 배경 제거)
+// ② 큰 AI가 애매한데 나머지 둘이 모두 '확실히 사람'이라는 곳은 사람으로(반투명해진 머리 등 복구)
+async function voteMatte(photo, big) {
+  const raw = photo.raw, W = raw.width, H = raw.height, n = W * H;
+  let r = null, fg = null;
+  if (AI.matte === 'loading') await Promise.race([AI.mattePromise, new Promise((res) => setTimeout(res, 15000))]);
+  if (AI.matte === 'ready') { try { const o = await runRVM(raw, 2, 0.5); if (o.alpha.length === n) { r = o.alpha; fg = o.fg; } } catch (e) { r = null; } }
+  let mp = null;
+  try {
+    await AI.need('still');
+    if (AI.still) AI.still.segment(raw, (res) => { const m = res.confidenceMasks && res.confidenceMasks[0]; if (m) mp = maskToFull(m, W, H); });
+  } catch (e) { mp = null; }
+  if (!r || !mp) return;
+  mp = blurF(mp, W, H, W / 250, 2);
+  const out = new Float32Array(n);
+  let cut = 0, add = 0;
+  for (let i = 0; i < n; i++) {
+    let a = big[i];
+    const rr = (r[i] - 0.02) / 0.96, rv = rr < 0 ? 0 : rr > 1 ? 1 : rr;
+    const bgVote = (1 - smooth01(0.04, 0.15, rv)) * (1 - smooth01(0.2, 0.45, mp[i]));
+    if (bgVote > 0 && a > rv) { const na = a + (rv - a) * bgVote; if (a - na > 0.3) cut++; a = na; }
+    const unsure = smooth01(0.03, 0.15, big[i]) * (1 - smooth01(0.85, 0.97, big[i]));
+    const fgVote = smooth01(0.85, 0.97, rv) * smooth01(0.55, 0.8, mp[i]) * unsure;
+    if (fgVote > 0 && rv > a) { const na = a + (rv - a) * fgVote; if (na - a > 0.3) add++; a = na; }
+    out[i] = a;
+  }
+  photo.alpha = out;
+  photo.voteCut = cut; photo.voteAdd = add;
+}
+
+// ---------------------------------------------------------------- 큰 오려내기 AI (갤럭시·컴퓨터용)
+// ONNX Runtime Web + WebGPU. 처음 한 번 받아서 기기에 저장해 둠
+const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.js';
+// ormbg: 사람 오려내기용으로 학습된 ISNet (Apache-2.0, schirrmacher/ormbg). BiRefNet·BEN2는 WebGPU 한도에 걸려서 뺌
+PB.BIG_MODELS = {
+  ormbg: { url: 'https://huggingface.co/onnx-community/ormbg-ONNX/resolve/main/onnx/model_fp16.onnx', mb: 88, norm: false },
+};
+AI.big = {};
+AI.bigProg = 0;
+AI.prefetchBig = function () {
+  if (AI.prefetchP || !PB.usesBig()) return AI.prefetchP;
+  const name = PB.MATTE_OPTS.engine === 'vote' ? 'ormbg' : PB.MATTE_OPTS.engine;
+  AI.prefetchP = fetchCached(PB.BIG_MODELS[name].url, (p) => { AI.bigProg = p; }, true).catch((e) => { console.warn('prefetch failed', e); });
+  return AI.prefetchP;
+};
+async function fetchCached(url, onProgress, storeOnly) {
+  let cache = null;
+  try { cache = await caches.open('wf-models-v1'); const hit = await cache.match(url); if (hit) { if (onProgress) onProgress(1); return storeOnly ? null : new Uint8Array(await hit.arrayBuffer()); } } catch (e) { cache = null; }
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('model download ' + res.status);
+  const total = +res.headers.get('content-length') || 0, reader = res.body.getReader(), parts = [];
+  let got = 0;
+  for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(value); got += value.length; if (onProgress && total) onProgress(got / total); }
+  const buf = new Uint8Array(got); let o = 0; for (const p of parts) { buf.set(p, o); o += p.length; }
+  if (cache) { try { await cache.put(url, new Response(buf, { headers: { 'content-type': 'application/octet-stream' } })); } catch (e) { /* 저장 공간 부족 등 — 다음에 다시 받음 */ } }
+  if (storeOnly) { if (!PB.IS_IOS || !cache) AI.prefetchBuf = buf; return null; }
+  return buf;
+}
+AI.loadBig = function (name, onProgress) {
+  if (AI.big[name]) return AI.big[name];
+  return (AI.big[name] = (async () => {
+    if (!window.ort) await loadScript(ORT_URL);
+    ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
+    step('큰AI받는중');
+    if (AI.prefetchP) await AI.prefetchP;
+    let buf = AI.prefetchBuf || null;
+    AI.prefetchBuf = null;
+    if (!buf) buf = await fetchCached(PB.BIG_MODELS[name].url, (p) => { AI.bigProg = p; if (onProgress) onProgress(p); });
+    const sess = await ort.InferenceSession.create(buf, { executionProviders: ['webgpu'], graphOptimizationLevel: 'all' });
+    step('큰AI준비:' + name);
+    return sess;
+  })());
+};
+AI.runBig = async function (name, raw) {
+  const sess = await AI.loadBig(name);
+  const S = 1024, W = raw.width, H = raw.height;
+  const c = newCanvas(S, S), g = c.getContext('2d', { willReadFrequently: true });
+  g.imageSmoothingQuality = 'high'; g.drawImage(raw, 0, 0, S, S);
+  const d = g.getImageData(0, 0, S, S).data, n = S * S, x = new Float32Array(3 * n);
+  const norm = PB.BIG_MODELS[name].norm !== false, M = [0.485, 0.456, 0.406], SD = [0.229, 0.224, 0.225];
+  for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) x[k * n + i] = norm ? (d[i * 4 + k] / 255 - M[k]) / SD[k] : d[i * 4 + k] / 255;
+  const inName = sess.inputNames[0];
+  const meta = sess.inputMetadata && sess.inputMetadata[0];
+  let tensor;
+  if (meta && meta.type === 'float16') {
+    const h = new Uint16Array(3 * n);
+    for (let i = 0; i < h.length; i++) h[i] = toHalf(x[i]);
+    tensor = new ort.Tensor('float16', h, [1, 3, S, S]);
+  } else tensor = new ort.Tensor('float32', x, [1, 3, S, S]);
+  const out = await sess.run({ [inName]: tensor });
+  const t = out[sess.outputNames[sess.outputNames.length - 1]];
+  let v = t.data;
+  if (t.type === 'float16') { const f = new Float32Array(v.length); for (let i = 0; i < v.length; i++) f[i] = fromHalf(v[i]); v = f; }
+  // 로짓이면 시그모이드
+  let mn = Infinity, mx = -Infinity; for (let i = 0; i < v.length; i += 97) { if (v[i] < mn) mn = v[i]; if (v[i] > mx) mx = v[i]; }
+  const logits = mn < -0.5 || mx > 1.5;
+  const m = new Float32Array(n);
+  for (let i = 0; i < n; i++) m[i] = logits ? 1 / (1 + Math.exp(-v[i])) : Math.min(1, Math.max(0, v[i]));
+  for (const k in out) { try { out[k].dispose && out[k].dispose(); } catch (e) { /* 무시 */ } }
+  // 1024×1024 → 원래 크기 (부드럽게 늘리기)
+  const A = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) {
+    const fy = ((y + 0.5) * S) / H - 0.5, y0 = Math.max(0, Math.floor(fy)), y1 = Math.min(S - 1, y0 + 1), ty = Math.min(1, Math.max(0, fy - y0));
+    for (let xx = 0; xx < W; xx++) {
+      const fx = ((xx + 0.5) * S) / W - 0.5, x0 = Math.max(0, Math.floor(fx)), x1 = Math.min(S - 1, x0 + 1), tx = Math.min(1, Math.max(0, fx - x0));
+      const a = m[y0 * S + x0] + (m[y0 * S + x1] - m[y0 * S + x0]) * tx, b = m[y1 * S + x0] + (m[y1 * S + x1] - m[y1 * S + x0]) * tx;
+      A[y * W + xx] = a + (b - a) * ty;
+    }
+  }
+  return A;
+};
+const _f32 = new Float32Array(1), _u32 = new Uint32Array(_f32.buffer);
+function toHalf(v) {
+  _f32[0] = v; const x = _u32[0], s = (x >>> 16) & 0x8000; let e = ((x >>> 23) & 0xff) - 127 + 15, m = x & 0x7fffff;
+  if (e <= 0) return s; if (e >= 31) return s | 0x7c00;
+  return s | (e << 10) | (m >>> 13);
+}
+function fromHalf(h) {
+  const s = h & 0x8000 ? -1 : 1, e = (h >>> 10) & 0x1f, m = h & 0x3ff;
+  if (e === 0) return s * Math.pow(2, -14) * (m / 1024);
+  if (e === 31) return m ? NaN : s * Infinity;
+  return s * Math.pow(2, e - 15) * (1 + m / 1024);
+}
+
+// 애매하게 반투명한 '번진 덩어리'(넓은 영역)만 사람/배경 중 하나로 또렷하게. 머리카락처럼 얇은 반투명 테두리는 그대로 둠
+PB.decisiveMatte = async function (photo) {
+  const raw = photo.raw, W = raw.width, H = raw.height, n = W * H, A = photo.alpha;
+  // 두 번째 AI(MediaPipe) 의견: 애매한 곳에서 사람인지 배경인지 판정을 도와줌
+  let mp = null;
+  try {
+    await AI.need('still');
+    if (AI.still) AI.still.segment(raw, (r) => { const m = r.confidenceMasks && r.confidenceMasks[0]; if (m) mp = maskToFull(m, W, H); });
+  } catch (e) { mp = null; }
+  if (mp) mp = blurF(mp, W, H, W / 250, 2);
+  const mid = new Float32Array(n);
+  for (let i = 0; i < n; i++) mid[i] = A[i] > 0.08 && A[i] < 0.92 ? 1 : 0;
+  const wide = blurF(mid, W, H, W * 0.025, 2);
+  const out = new Float32Array(n);
+  let changed = 0;
+  for (let i = 0; i < n; i++) {
+    const s = smooth01(0.45, 0.75, wide[i]);
+    if (s <= 0) { out[i] = A[i]; continue; }
+    const t = smooth01(0.4, 0.6, mp ? 0.4 * A[i] + 0.6 * mp[i] : A[i]);
+    out[i] = A[i] + (t - A[i]) * s;
+    if (s > 0.5 && Math.abs(out[i] - A[i]) > 0.2) changed++;
+  }
+  photo.alpha = out;
+  photo.decisivePx = changed;
+};
+function maskToFull(m, W, H) {
+  const mw = m.width, mh = m.height, src = m.getAsFloat32Array(), out = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) {
+    const fy = ((y + 0.5) * mh) / H - 0.5, y0 = Math.max(0, Math.floor(fy)), y1 = Math.min(mh - 1, y0 + 1), ty = Math.min(1, Math.max(0, fy - y0));
+    for (let x = 0; x < W; x++) {
+      const fx = ((x + 0.5) * mw) / W - 0.5, x0 = Math.max(0, Math.floor(fx)), x1 = Math.min(mw - 1, x0 + 1), tx = Math.min(1, Math.max(0, fx - x0));
+      const a = src[y0 * mw + x0] + (src[y0 * mw + x1] - src[y0 * mw + x0]) * tx;
+      const b = src[y1 * mw + x0] + (src[y1 * mw + x1] - src[y1 * mw + x0]) * tx;
+      out[y * W + x] = a + (b - a) * ty;
+    }
+  }
+  return out;
+}
+PB.fixGaps = async function (photo) {
+  if (!photo.alpha) return;
+  await AI.need('still');
+  if (!AI.still) return;
+  const raw = photo.raw, W = raw.width, H = raw.height, n = W * H, A = photo.alpha;
+  let mp = null;
+  AI.still.segment(raw, (r) => { const m = r.confidenceMasks && r.confidenceMasks[0]; if (m) mp = maskToFull(m, W, H); });
+  if (!mp) return;
+  mp = blurF(mp, W, H, W / 300, 2);
+  const px = raw.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+  // 주변 원래 배경색 추정: 확실한 배경(RVM·MediaPipe 둘 다 배경)만 모아서 넓게 번지게
+  const R = W * 0.045, wb = new Float32Array(n), br = new Float32Array(n), bg = new Float32Array(n), bb = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const w = A[i] < 0.04 && mp[i] < 0.2 ? 1 : 0;
+    wb[i] = w; br[i] = w * px[i * 4]; bg[i] = w * px[i * 4 + 1]; bb[i] = w * px[i * 4 + 2];
+  }
+  const Wb = blurF(wb, W, H, R), Br = blurF(br, W, H, R), Bg = blurF(bg, W, H, R), Bb = blurF(bb, W, H, R);
+  const hole = new Float32Array(n);
+  let changed = 0;
+  for (let i = 0; i < n; i++) {
+    if (A[i] < 0.3 || Wb[i] < 0.02) continue;
+    const k = 1 / Wb[i], dr = px[i * 4] - Br[i] * k, dg = px[i * 4 + 1] - Bg[i] * k, db = px[i * 4 + 2] - Bb[i] * k;
+    const d = Math.sqrt(dr * dr * 0.3 + dg * dg * 0.59 + db * db * 0.11) + Math.abs(dr - dg) * 0.25 + Math.abs(db - dg) * 0.25;
+    const colorSame = 1 - smooth01(14, 34, d);
+    const mpBg = 1 - smooth01(0.18, 0.45, mp[i]);
+    hole[i] = colorSame * mpBg;
+  }
+  const h = blurF(hole, W, H, W / 700, 2);
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) { const v = Math.min(1, h[i] * 1.3); out[i] = A[i] * (1 - v); if (v > 0.5) changed++; }
+  photo.alpha = out;
+  photo.gapPx = changed;
+};
+
 function boxMean(x, W, H, r) { return blurF(x, W, H, r, 1); }
 function guidedAlpha(px, A, W, H) {
   const n = W * H, I = new Float32Array(n);

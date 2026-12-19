@@ -327,6 +327,7 @@ $('#btn-start').addEventListener('click', async () => {
   state.seed = Math.floor(Math.random() * 1e9);
   state.titleEdited = false;
   state.photos = [];
+  if (AI.prefetchBig) AI.prefetchBig();
   await goPick();
 });
 // 찍기 전에 프레임 고르기 (실제 포토부스처럼) — 사람 자리는 회색 실루엣으로
@@ -503,6 +504,18 @@ async function goTone() {
     await sleep(300);   // 카메라가 쓰던 메모리가 비워질 시간
     await AI.load();
     if (AI.matte === 'loading') await Promise.race([AI.mattePromise, sleep(90000)]);
+    if (PB.usesBig && PB.usesBig()) {
+      // 고화질 AI: 처음 한 번은 약 88MB를 받아요 (받는 중이면 진행률 표시)
+      const name = PB.MATTE_OPTS.engine === 'vote' ? 'ormbg' : PB.MATTE_OPTS.engine;
+      let done = false;
+      const p = AI.loadBig(name).then(() => { done = true; }, () => { done = true; });
+      while (!done) {
+        const pct = Math.round((AI.bigProg || 0) * 100);
+        setBusy(true, pct > 0 && pct < 100 ? `고화질 AI를 받는 중이에요… ${pct}%\n(처음 한 번만, 약 ${PB.BIG_MODELS[name].mb}MB)` : '고화질 AI를 준비하는 중이에요…');
+        await sleep(250);
+      }
+      await p;
+    }
     step('보정시작');
     for (let k = 0; k < need.length; k++) {
       setBusy(true, need.length > 1 ? `사진 ${k + 1} / ${need.length}\n보정하는 중이에요…` : '사진을 보정하는 중이에요…');
