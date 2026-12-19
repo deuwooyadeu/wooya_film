@@ -598,6 +598,14 @@ function bbox(f, idx, pad, W, H) {
   x1 = Math.min(W, Math.ceil(x1 + pad)); y1 = Math.min(H, Math.ceil(y1 + pad));
   return { x: x0, y: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0) };
 }
+function hull(pts) {
+  const p = pts.slice().sort((a, b) => a.x - b.x || a.y - b.y);
+  const cr = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lo = [], up = [];
+  for (const q of p) { while (lo.length >= 2 && cr(lo[lo.length - 2], lo[lo.length - 1], q) <= 0) lo.pop(); lo.push(q); }
+  for (let k = p.length - 1; k >= 0; k--) { const q = p[k]; while (up.length >= 2 && cr(up[up.length - 2], up[up.length - 1], q) <= 0) up.pop(); up.push(q); }
+  return lo.slice(0, -1).concat(up.slice(0, -1));
+}
 function path(g, pts, close) {
   g.beginPath();
   pts.forEach((p, k) => (k ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)));
@@ -661,6 +669,78 @@ function healSpots(R, G, B, M, w, h, fw) {
   return S;
 }
 
+
+// ---- 잡티·여드름 지우기 v2: 주파수 분리 (색·밝기 층 / 결 층)
+// 1) 색·밝기 층에서 주변보다 어둡거나 붉은 곳을 여러 크기로 찾음 (붉은 여드름은 모양 상관없이, 어두운 점은 동그란 것만)
+// 2) 아주 진하고 붉지 않은 점(점·모반)·안경테는 보호
+// 3) 색·밝기 층은 주변 피부로 메우고, 결 층은 옆 피부의 모공 결을 빌려 와서 → 플라스틱처럼 안 보임
+PB.SKIN_V = 3;
+PB.SKIN3 = { even: 0.6, skin: 0.35, bright: 0.35, passes: 2 };
+PB.HEAL2 = { dark: 0.035, red: 0.012, strength: 1, gain: 2.2 };
+function healSpots2(R, G, B, M, w, h, fw, Z) {
+  const n = w * h, P = PB.HEAL2;
+  const Y = new Float32Array(n), C = new Float32Array(n);
+  for (let i = 0; i < n; i++) { Y[i] = 0.299 * R[i] + 0.587 * G[i] + 0.114 * B[i]; C[i] = R[i] - 0.5 * (G[i] + B[i]); }
+  const rT = Math.max(1, fw * 0.0045);                 // 결(모공) 크기
+  const rS = Math.max(1, fw * 0.007), rM = Math.max(2, fw * 0.016), rL = Math.max(3, fw * 0.045);
+  const Ys = blurF(Y, w, h, rS, 2), Cs = blurF(C, w, h, rS, 2);
+  const Ym = blurF(Y, w, h, rM, 2), Cm = blurF(C, w, h, rM, 2);
+  const Yl = blurF(Y, w, h, rL), Cl = blurF(C, w, h, rL);
+  const Cb2 = blurF(C, w, h, Math.max(3, fw * 0.026), 2);
+  const spot = new Float32Array(n), hard = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const base = Math.max(0.06, Yl[i]);
+    const ds = (Yl[i] - Ys[i]) / base, dm = (Yl[i] - Ym[i]) / base;
+    const rs = Cs[i] - Cl[i], rm = Cm[i] - Cl[i], rb = Cb2[i] - Cl[i];
+    // 점·안경테·속눈썹 그늘: 진하고 붉지 않음 → 보호
+    if (rs < 0.02 && (Y[i] < 0.16 || ds > 0.28)) { hard[i] = 1; continue; }
+    if (M[i] < 0.4) continue;
+    // 붉은 여드름·자국: 작은·중간·큰 크기 어디서든 붉게 튀면 (모양 상관없이)
+    // Z: 코 옆·얼굴 가장자리처럼 원래 그늘진 곳은 큰 크기 검사에서 뺌 (입체감 유지)
+    const z = Z ? Z[i] : 1;
+    const red = Math.max((rs - P.red) / 0.03, (rm - P.red * 0.8) / 0.03 * (0.4 + 0.6 * z), (rb - P.red * 0.7) / 0.03 * z);
+    // 어두운 잡티: 동그란 것만 (주름·팔자 같은 긴 줄은 중간 크기에서도 남아서 제외)
+    const dark = dm < ds * 0.6 ? (ds - P.dark) / 0.05 : 0;
+    const darkRed = rs > 0.004 && dm < ds * 0.8 ? Math.max(0, (Math.max(ds, dm) - P.dark) / 0.05) * 0.8 * z : 0;   // 살짝 붉은 갈색 자국 (동그란 것만)
+    const sc = Math.max(red, dark, darkRed) * (Z ? 0.35 + 0.65 * z : 1);
+    spot[i] = sc > 0 ? Math.min(1, sc) : 0;
+  }
+  const prot = blurF(hard, w, h, Math.max(1, fw * 0.012), 2);
+  const S = blurF(spot, w, h, Math.max(1, fw * 0.006), 2);
+  for (let i = 0; i < n; i++) {
+    S[i] = prot[i] > 0.05 ? 0 : Math.min(1, S[i] * P.gain) * P.strength * (M[i] > 0.3 ? 1 : M[i] / 0.3);
+  }
+  // 색·밝기 층(Low)과 결 층(High)으로 나눔
+  const chans = [R, G, B];
+  const lows = chans.map((X) => blurF(X, w, h, rT, 2));
+  // 메울 색: 잡티가 아닌 피부만으로 넓게 흐림 (정규화 흐림)
+  const keep = new Float32Array(n);
+  for (let i = 0; i < n; i++) keep[i] = (1 - Math.min(1, S[i] * 1.6)) * (M[i] > 0.3 && prot[i] < 0.05 ? 1 : 0);
+  const rF = Math.max(2, fw * 0.025);
+  const den = blurF(keep, w, h, rF);
+  const fills = lows.map((L) => { const t = new Float32Array(n); for (let i = 0; i < n; i++) t[i] = L[i] * keep[i]; return blurF(t, w, h, rF); });
+  // 빌려 올 결: 옆(가로·세로 fw*4%) 중 잡티 아닌 피부의 결
+  const off = Math.max(3, Math.round(fw * 0.04));
+  const cand = [off, -off, off * w, -off * w];
+  for (let i = 0; i < n; i++) {
+    const s = S[i];
+    if (s < 0.01 || den[i] < 0.02) continue;
+    let src = -1;
+    for (const o of cand) { const j = i + o; if (j >= 0 && j < n && keep[j] > 0.8) { src = j; break; } }
+    const sw = s * Math.min(1, den[i] / 0.25);
+    for (let c = 0; c < 3; c++) {
+      const X = chans[c], L = lows[c];
+      const fillLow = fills[c][i] / den[i];
+      const hi = X[i] - L[i];
+      const hiNew = src >= 0 ? chans[c][src] - lows[c][src] : hi * 0.4;
+      const nl = L[i] + (fillLow - L[i]) * sw;
+      const nh = hi + (hiNew - hi) * sw;
+      X[i] = nl + nh;
+    }
+  }
+  return S;
+}
+
 // ---- 피부: 국소 평균/분산 필터(Lee) + 모공 되살리기 + 톤 고르기 + 로그 곡선 밝히기
 function smoothSkin(src, faces, lv) {
   const W = src.width, H = src.height;
@@ -669,7 +749,9 @@ function smoothSkin(src, faces, lv) {
   for (const f of faces) {
     const fw = dist(f[234], f[454]);
     if (fw < 70) continue;
-    const b = bbox(f, FACE_OVAL, fw * 0.06, W, H), n = b.w * b.h;
+    const b0 = bbox(f, FACE_OVAL, fw * 0.06, W, H);
+    const lift0 = PB.SKIN_V >= 3 ? Math.ceil(dist(f[10], f[9]) * 1.2) : 0;
+    const b = { x: b0.x, y: Math.max(0, b0.y - lift0), w: b0.w, h: b0.h + (b0.y - Math.max(0, b0.y - lift0)) }, n = b.w * b.h;
     const eyeW = (dist(f[33], f[133]) + dist(f[263], f[362])) / 2;
     // 1) 피부 마스크 (얼굴 윤곽을 살짝 안으로, 눈·눈썹·입술·콧구멍 빼고)
     const m = newCanvas(b.w, b.h), mg = m.getContext('2d');
@@ -678,7 +760,18 @@ function smoothSkin(src, faces, lv) {
     FACE_OVAL.forEach((i) => { cx += f[i].x; cy += f[i].y; });
     cx /= FACE_OVAL.length; cy /= FACE_OVAL.length;
     mg.fillStyle = '#fff';
-    path(mg, FACE_OVAL.map((i) => ({ x: f[i].x + (cx - f[i].x) * 0.04, y: f[i].y + (cy - f[i].y) * 0.04 })), true); mg.fill();
+    // 옆얼굴이면 윤곽 점 순서가 꼬여서 구멍이 생김 → 볼록 껍질로 채움
+    const ovalPts = FACE_OVAL.map((i) => ({ x: f[i].x + (cx - f[i].x) * 0.04, y: f[i].y + (cy - f[i].y) * 0.04 }));
+    path(mg, hull(ovalPts), true); mg.fill();
+    // v3: AI 얼굴 윤곽은 이마 중간에서 끝나서 → 윗부분 점들을 위로 밀어 이마 전체까지 (머리카락은 아래에서 피부색 검사로 뺌)
+    let extra = null;
+    if (PB.SKIN_V >= 3) {
+      let ux = f[10].x - f[152].x, uy = f[10].y - f[152].y; const ul = Math.hypot(ux, uy) || 1; ux /= ul; uy /= ul;
+      const lift = dist(f[10], f[9]) * 1.1, top = (f[10].x - cx) * ux + (f[10].y - cy) * uy;
+      const ext = ovalPts.map((p) => { const t = ((p.x - cx) * ux + (p.y - cy) * uy) / (top || 1); const k = Math.max(0, t - 0.3) / 0.7; return { x: p.x + ux * lift * k, y: p.y + uy * lift * k }; });
+      extra = newCanvas(b.w, b.h);
+      const eg = extra.getContext('2d'); eg.translate(-b.x, -b.y); eg.fillStyle = '#fff'; path(eg, hull(ext), true); eg.fill();
+    }
     mg.globalCompositeOperation = 'destination-out';
     mg.lineJoin = 'round'; mg.lineCap = 'round';
     for (const idx of [EYE_R, EYE_L]) { path(mg, idx.map((i) => f[i]), true); mg.fill(); mg.lineWidth = eyeW * 0.35; mg.stroke(); }
@@ -689,14 +782,60 @@ function smoothSkin(src, faces, lv) {
     const md = mg.getImageData(0, 0, b.w, b.h).data;
     let M = new Float32Array(n);
     for (let i = 0; i < n; i++) M[i] = md[i * 4 + 3] / 255;
+    if (extra) {
+      // 넓힌 이마 부분: 눈썹 위 + 피부색인 곳만 (머리카락·배경 제외)
+      const xd = extra.getContext('2d').getImageData(0, 0, b.w, b.h).data, pd = og.getImageData(b.x, b.y, b.w, b.h).data;
+      const browY = Math.min(f[105].y, f[334].y, f[66].y, f[296].y);
+      for (let i = 0; i < n; i++) {
+        if (M[i] > 0.5 || xd[i * 4 + 3] < 128) continue;
+        if (b.y + Math.floor(i / b.w) > browY) continue;
+        const r = pd[i * 4] / 255, g = pd[i * 4 + 1] / 255, bb = pd[i * 4 + 2] / 255;
+        const cr = 0.5 + 0.5 * r - 0.4187 * g - 0.0813 * bb, cb = 0.5 - 0.1687 * r - 0.3313 * g + 0.5 * bb;
+        const skin = smooth01(0.51, 0.55, cr) * (1 - smooth01(0.67, 0.71, cr)) * smooth01(0.31, 0.35, cb) * (1 - smooth01(0.51, 0.55, cb)) * Math.min(1, Math.max(0, (r - 0.25) * 5));
+        M[i] = Math.max(M[i], skin);
+      }
+    }
     M = blurF(M, b.w, b.h, fw * 0.015);
 
     // 2) 색 채널을 따로 꺼냄 (0~1)
     const id = og.getImageData(b.x, b.y, b.w, b.h), d = id.data;
     const R = new Float32Array(n), G = new Float32Array(n), B = new Float32Array(n);
     for (let i = 0; i < n; i++) { R[i] = d[i * 4] / 255; G[i] = d[i * 4 + 1] / 255; B[i] = d[i * 4 + 2] / 255; }
-    const Sd = healSpots(R, G, B, M, b.w, b.h, fw);
-    if (PB.HEAL.debug) PB.HEAL.last = { S: Sd, M: M.slice(), b };
+    const v2 = PB.SKIN_V >= 2;
+    let Z = null;
+    if (PB.SKIN_V >= 3) {
+      // 그늘 구역: 얼굴 가장자리 띠 + 코 양옆·콧방울·눈 안쪽 → 큰 크기 여드름 검사 약하게
+      const zc = newCanvas(b.w, b.h), zg = zc.getContext('2d');
+      zg.fillStyle = '#fff'; zg.fillRect(0, 0, b.w, b.h); zg.translate(-b.x, -b.y);
+      zg.globalCompositeOperation = 'destination-out';
+      for (const [i, r] of [[129, 0.1], [358, 0.1], [193, 0.08], [417, 0.08], [6, 0.06], [64, 0.08], [294, 0.08]]) { zg.beginPath(); zg.arc(f[i].x, f[i].y, fw * r, 0, 7); zg.fill(); }
+      const zd = zg.getImageData(0, 0, b.w, b.h).data;
+      const Mi = blurF(M, b.w, b.h, fw * 0.05, 2);
+      Z = new Float32Array(n);
+      for (let i = 0; i < n; i++) Z[i] = (zd[i * 4 + 3] / 255) * smooth01(0.75, 0.95, Mi[i]);
+      Z = blurF(Z, b.w, b.h, fw * 0.02, 2);
+    }
+    let Sd = v2 ? healSpots2(R, G, B, M, b.w, b.h, fw, Z) : healSpots(R, G, B, M, b.w, b.h, fw);
+    if (PB.SKIN_V >= 3) {
+      // 한 번 더 훑어서 남은 여드름 잡기
+      const S2 = healSpots2(R, G, B, M, b.w, b.h, fw, Z);
+      for (let i = 0; i < n; i++) Sd[i] = Math.max(Sd[i], S2[i]);
+      // 울퉁불퉁함 고르기: 중간 크기 굴곡(이마 요철 등)만 줄이고, 모공 결(작은 크기)과 얼굴 입체(큰 크기)는 그대로
+      const r1 = Math.max(1, fw * 0.005), r2 = Math.max(3, fw * 0.03);
+      const Yc = new Float32Array(n);
+      for (let i = 0; i < n; i++) Yc[i] = 0.299 * R[i] + 0.587 * G[i] + 0.114 * B[i];
+      const Y1 = blurF(Yc, b.w, b.h, r1, 2), Y2 = blurF(Yc, b.w, b.h, r2, 2);
+      const wv = new Float32Array(n);
+      for (let i = 0; i < n; i++) { const amp = Math.abs(Y1[i] - Y2[i]); wv[i] = M[i] * PB.SKIN3.even * (1 - smooth01(0.035, 0.09, amp)); }
+      for (const X of [R, G, B]) {
+        const L1 = blurF(X, b.w, b.h, r1, 2), L2 = blurF(X, b.w, b.h, r2, 2);
+        for (let i = 0; i < n; i++) { if (wv[i] <= 0) continue; const mid = L1[i] - L2[i]; X[i] -= mid * wv[i]; }
+      }
+    }
+    // v2: 덜 뽀샤시하게 — 문지르기·밝히기를 줄이고 결을 남김
+    const v3 = PB.SKIN_V >= 3;
+    const kSkin = v3 ? PB.SKIN3.skin : v2 ? 0.28 : 1, kBright = v3 ? PB.SKIN3.bright : v2 ? 0.3 : 1, kTone = v2 ? 0.75 : 1, kRed = v2 ? 1.5 : 1;
+    if (PB.HEAL.debug) (PB.HEAL.lasts = PB.HEAL.lasts || []).push({ S: Sd, M: M.slice(), b, v: PB.SKIN_V });
     const rs = fw * 0.02, rd = Math.max(1, fw * 0.004), rc = fw * 0.04;
     const res = [R, G, B].map((I) => {
       const mean = blurF(I, b.w, b.h, rs);
@@ -719,7 +858,7 @@ function smoothSkin(src, faces, lv) {
       const gate = smooth01(0.51, 0.55, cr) * (1 - smooth01(0.67, 0.71, cr)) * smooth01(0.31, 0.35, cb) * (1 - smooth01(0.51, 0.55, cb));
       const dark = Math.min(1, Math.max(0, (r - 0.2) * 4));
       M[i] *= (0.35 + 0.65 * gate) * dark;
-      const k = M[i] * lv.skin;
+      const k = M[i] * lv.skin * kSkin;
       const nr = r + (res[0][i] - r) * k, ng = g + (res[1][i] - g) * k, nb = bb + (res[2][i] - bb) * k;
       Y[i] = 0.299 * nr + 0.587 * ng + 0.114 * nb;
       Cb[i] = 0.5 - 0.1687 * nr - 0.3313 * ng + 0.5 * nb;
@@ -734,11 +873,11 @@ function smoothSkin(src, faces, lv) {
     for (let i = 0; i < n; i++) {
       const mk = M[i];
       if (mk < 0.003) continue;
-      let cb = Cb[i] + (Cb2[i] - Cb[i]) * 0.4 * mk;
-      let cr = Cr[i] + (Cr2[i] - Cr[i]) * 0.4 * mk;
-      cr -= 0.3 * mk * Math.max(0, cr - crMean);
+      let cb = Cb[i] + (Cb2[i] - Cb[i]) * 0.4 * kTone * mk;
+      let cr = Cr[i] + (Cr2[i] - Cr[i]) * 0.4 * kTone * mk;
+      cr -= 0.3 * kRed * mk * Math.max(0, cr - crMean);
       let y = Y[i];
-      y += (Math.log(1 + (beta - 1) * y) / lb - y) * lv.bright * mk;
+      y += (Math.log(1 + (beta - 1) * y) / lb - y) * lv.bright * kBright * mk;
       const o = i * 4;
       d[o] = (y + 1.402 * (cr - 0.5)) * 255;
       d[o + 1] = (y - 0.344136 * (cb - 0.5) - 0.714136 * (cr - 0.5)) * 255;

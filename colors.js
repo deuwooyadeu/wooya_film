@@ -108,7 +108,7 @@ function scaled(src, w, h) {
   g.imageSmoothingQuality = 'high'; g.drawImage(src, 0, 0, c.width, c.height);
   return c;
 }
-PB.TONE_OPTS = { neutralGlow: true };
+PB.TONE_OPTS = { neutralGlow: true, glowScale: 0.6 };   // 뽀샤시(빛 번짐)는 예전의 60%만 — 덜 뿌옇게
 function glow(canvas, amount) {
   const w = canvas.width, h = canvas.height;
   const small = scaled(scaled(canvas, w / 4, h / 4), w / 16, h / 16);
@@ -188,7 +188,7 @@ PB.applyTone = function (src, id, w) {
   if (t.sharpen) sharpen(img, t.sharpen * Math.min(1, w / 1000));
   g.putImageData(img, 0, 0);
   if (t.clarity) clarity(cv, t.clarity);
-  if (t.glow) glow(cv, t.glow);
+  if (t.glow) glow(cv, t.glow * (PB.TONE_OPTS.glowScale ?? 1));
   return cv;
 };
 })();
