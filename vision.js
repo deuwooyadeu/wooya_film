@@ -28,7 +28,10 @@ const AI = PB.AI = { state: 'idle', matte: 'idle', live: null, still: null, face
 function notify() { AI.listeners.forEach((f) => f(AI.state)); }
 AI.on = (f) => AI.listeners.push(f);
 
+const SAFE = (window.WF && WF.safe) || 0;
+const step = (s) => window.WF && WF.step(s, true);
 async function create(Cls, fs, opts) {
+  if (SAFE >= 2) return await Cls.createFromOptions(fs, { ...opts, baseOptions: { ...opts.baseOptions, delegate: 'CPU' } });
   try {
     return await Cls.createFromOptions(fs, { ...opts, baseOptions: { ...opts.baseOptions, delegate: 'GPU' } });
   } catch (e) {
@@ -46,28 +49,39 @@ AI.load = function () {
   if (AI.promise) return AI.promise;
   AI.state = 'loading'; notify();
   AI.promise = (async () => {
-    const m = await import(`${BASE}/vision_bundle.mjs`);
-    const fs = await m.FilesetResolver.forVisionTasks(`${BASE}/wasm`);
-    const segOpts = { baseOptions: { modelAssetPath: SEG_MODEL }, outputConfidenceMasks: true, outputCategoryMask: false };
-    AI.live = await create(m.ImageSegmenter, fs, { ...segOpts, runningMode: 'VIDEO' });
-    AI.still = await create(m.ImageSegmenter, fs, { ...segOpts, runningMode: 'IMAGE' });
+    step('AI받는중');
+    const m = AI.mp = await import(`${BASE}/vision_bundle.mjs`);
+    const fs = AI.fs = await m.FilesetResolver.forVisionTasks(`${BASE}/wasm`);
     AI.face = await create(m.FaceLandmarker, fs, { baseOptions: { modelAssetPath: FACE_MODEL }, runningMode: 'IMAGE', numFaces: 6 });
     AI.faceLive = await create(m.FaceLandmarker, fs, { baseOptions: { modelAssetPath: FACE_MODEL }, runningMode: 'VIDEO', numFaces: 6 });
     const warm = newCanvas(96, 96);
     warm.getContext('2d').fillRect(0, 0, 96, 96);
-    try { AI.still.segment(warm, () => {}); AI.face.detect(warm); } catch (e) { /* 무시 */ }
+    try { AI.face.detect(warm); } catch (e) { /* 무시 */ }
     AI.state = 'ready'; notify();
-    loadMatte();
+    step('AI준비끝');
+    loadMatte().then(() => { if (AI.matte !== 'ready') AI.need('still'); });
   })().catch((e) => { console.warn('AI load failed', e); AI.state = 'error'; notify(); });
   return AI.promise;
 };
 
 // ---------------------------------------------------------------- RVM (머리카락까지 오려내는 모델)
 // WebGPU가 있는 기기(iOS 26 이상 사파리 등)에서만 씀. 없으면 MediaPipe로 대신해요.
+// 사람 영역 모델(MediaPipe) — 필요할 때만 만들어요
+const SEG_OPTS = { baseOptions: { modelAssetPath: SEG_MODEL }, outputConfidenceMasks: true, outputCategoryMask: false };
+AI.need = function (which) {
+  const key = which + 'P';
+  if (AI[key]) return AI[key];
+  return (AI[key] = (async () => {
+    if (AI.state !== 'ready') await AI.load();
+    AI[which] = await create(AI.mp.ImageSegmenter, AI.fs, { ...SEG_OPTS, runningMode: which === 'live' ? 'VIDEO' : 'IMAGE' });
+    step(which === 'live' ? '가벼운분리준비' : '사진분리준비');
+  })().catch((e) => { console.warn('segmenter failed', e); }));
+};
 function loadMatte() {
   if (AI.mattePromise) return AI.mattePromise;
-  if (!('gpu' in navigator)) { AI.matte = 'unsupported'; return (AI.mattePromise = Promise.resolve()); }
+  if (!('gpu' in navigator) || SAFE >= 2) { AI.matte = 'unsupported'; return (AI.mattePromise = Promise.resolve()); }
   AI.matte = 'loading';
+  step('정밀분리받는중');
   AI.mattePromise = (async () => {
     if (!window.tf) await loadScript(TF_URL);
     await loadScript(TF_GPU_URL);
@@ -75,8 +89,10 @@ function loadMatte() {
     if (!ok) throw new Error('webgpu backend unavailable');
     await tf.ready();
     AI.rvm = await tf.loadGraphModel(RVM_URL);
+    step('정밀분리준비운동');
     await runRVM(newCanvas(...PB.LIVE_SIZE(4 / 3)), 1);   // 준비 운동은 작은 크기 하나만 (메모리 절약)
     AI.matte = 'ready';
+    step('정밀분리준비끝');
   })().catch((e) => { console.warn('RVM failed, using MediaPipe', e); AI.matte = 'error'; });
   return AI.mattePromise;
 }
@@ -149,6 +165,7 @@ const smooth01 = (e0, e1, x) => { const t = Math.min(1, Math.max(0, (x - e0) / (
 // ---------------------------------------------------------------- 실시간 미리보기용 (MediaPipe)
 const live = { small: newCanvas(384, 288), mask: newCanvas(384, 288), last: 0 };
 AI.liveMask = function (src, vw, vh) {
+  if (!AI.live) { AI.need('live'); return null; }
   if (AI.state !== 'ready' || !vw || !vh) return null;
   const sw = 384, sh = Math.round((384 * vh) / vw);
   if (live.small.width !== sw || live.small.height !== sh) { live.small.width = sw; live.small.height = sh; }
@@ -225,6 +242,7 @@ AI.analyze = async function (photo) {
     } catch (e) { console.warn('RVM run failed', e); }
   }
   if (!photo.alpha) {
+    await AI.need('still');
     try {
       AI.still.segment(raw, (r) => {
         const m = r.confidenceMasks && r.confidenceMasks[0];

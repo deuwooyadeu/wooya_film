@@ -41,7 +41,9 @@ function todayStr() {
   const d = new Date();
   return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
 }
-function show(id) { $$('.screen').forEach((s) => s.classList.toggle('active', s.id === id)); }
+const SAFE = (window.WF && WF.safe) || 0;
+const step = (s, once) => window.WF && WF.step(s, once);
+function show(id) { step(id.replace('screen-', '화면:')); $$('.screen').forEach((s) => s.classList.toggle('active', s.id === id)); }
 function setBusy(on, text) { $('#busy').hidden = !on; if (text) $('#busy-text').innerText = text; }
 
 // ---------------------------------------------------------------- 테마
@@ -104,10 +106,13 @@ async function startCamera() {
     return;
   }
   camMsg('카메라를 켜는 중이에요…');
+  step('카메라요청');
   try {
+    const big = SAFE < 2;
     const stream = await navigator.mediaDevices.getUserMedia({
-      audio: false, video: { facingMode: state.facing, width: { ideal: 1920 }, height: { ideal: 1440 } },
+      audio: false, video: { facingMode: state.facing, width: { ideal: big ? 1440 : 1280 }, height: { ideal: big ? 1080 : 960 } },
     });
+    step('카메라켜짐');
     if (token !== cam.token) { stream.getTracks().forEach((t) => t.stop()); return; }
     cam.stream = stream;
     video.srcObject = stream;
@@ -181,9 +186,9 @@ async function runLive(gen) {
     if (viewport.classList.contains('show-captured')) continue;
     const s = source();
     if (!s.w || !s.h) continue;
-    const full = AI.state === 'ready' && (state.bg === 'off' || AI.matte === 'ready') && PB.toneReady(state.tone);
+    const full = SAFE < 1 && AI.state === 'ready' && (state.bg === 'off' || AI.matte === 'ready') && PB.toneReady(state.tone);
     try {
-      if (full) await drawFull(s, gen); else drawQuick(s);
+      if (full) { step('미리보기:고화질', true); await drawFull(s, gen); } else { step('미리보기:가벼움', true); drawQuick(s); }
     } catch (e) { console.warn('live frame failed', e); drawQuick(s); }
   }
 }
@@ -205,7 +210,7 @@ async function drawFull(s, gen) {
 }
 // 아직 준비 중일 때 쓰는 가벼운 미리보기 (MediaPipe + 색감표만)
 function drawQuick(s) {
-  const swap = state.bg !== 'off' && AI.state === 'ready';
+  const swap = SAFE < 3 && state.bg !== 'off' && AI.state === 'ready';
   const toned = PB.toneReady(state.tone);
   const on = swap || toned;
   viewport.classList.toggle('live-on', on);

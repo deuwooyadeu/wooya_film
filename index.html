@@ -168,18 +168,47 @@
 
 <div class="busy" id="busy" hidden><div class="spinner"></div><p id="busy-text">만드는 중…</p></div>
 
-<div id="err-box" hidden style="position:fixed;left:10px;right:10px;bottom:calc(env(safe-area-inset-bottom,0px) + 10px);z-index:99;background:rgba(20,10,10,.92);color:#fff;font:12px/1.5 -apple-system,sans-serif;padding:10px 12px;border-radius:12px;white-space:pre-wrap;word-break:break-all"></div>
+<div id="err-box" hidden style="position:fixed;left:10px;right:10px;top:calc(env(safe-area-inset-top,0px) + 64px);z-index:99;background:rgba(20,10,10,.92);color:#fff;font:12px/1.5 -apple-system,sans-serif;padding:10px 12px;border-radius:12px;white-space:pre-wrap;word-break:break-all"></div>
 <script>
+// 앱이 갑자기 꺼져도(메모리 부족 등) 다음에 열 때 어디서 멈췄는지 보이게 + 점점 가벼운 모드로
 (function () {
-  var box = document.getElementById('err-box'), seen = {};
-  function show(msg) {
-    if (seen[msg]) return; seen[msg] = 1;
-    box.hidden = false;
-    box.textContent = '⚠️ 오류가 났어요 (이 화면을 캡처해서 알려 주세요)\n' + Object.keys(seen).join('\n');
+  var box = document.getElementById('err-box'), lines = [], errs = {};
+  function get(k, d) { try { var v = localStorage.getItem(k); return v == null ? d : v; } catch (e) { return d; } }
+  function set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* 무시 */ } }
+  var q = new URLSearchParams(location.search);
+  if (q.has('safe')) set('wf_safe', String(Math.max(0, Math.min(3, +q.get('safe') || 0))));
+  var safe = +get('wf_safe', '0') || 0, prev = get('wf_log', '');
+  if (get('wf_alive', '0') === '1') {
+    safe = Math.min(safe + 1, 3); set('wf_safe', String(safe));
+    lines.push('지난번에 앱이 갑자기 꺼졌어요. 이번엔 더 가벼운 모드(' + safe + '단계)로 켤게요.',
+               '기록: ' + prev.split('|').filter(Boolean).slice(-6).join(' → '));
   }
-  window.addEventListener('error', function (e) { show((e.message || 'error') + ' @' + (e.filename || '').split('/').pop() + ':' + e.lineno); });
-  window.addEventListener('unhandledrejection', function (e) { var r = e.reason; show('promise: ' + (r && (r.name + ': ' + r.message) || r)); });
+  set('wf_log', '');
+  function alive() { set('wf_alive', document.visibilityState === 'visible' ? '1' : '0'); }
+  document.addEventListener('visibilitychange', alive);
+  window.addEventListener('pagehide', function () { set('wf_alive', '0'); });
+  alive();
+  function render() {
+    var all = lines.concat(Object.keys(errs));
+    if (!all.length) return;
+    box.hidden = false;
+    box.textContent = '⚠️ 이 화면을 캡처해서 알려 주세요 (누르면 닫혀요)\n' + all.join('\n') +
+      '\n[' + (navigator.userAgent.match(/OS [\d_]+/) || [''])[0] + ' · 모드 ' + safe + ' · gpu ' + ('gpu' in navigator ? 'O' : 'X') + ']';
+  }
+  var seenSteps = {};
+  window.WF = {
+    safe: safe,
+    step: function (s, once) {
+      if (once) { if (seenSteps[s]) return; seenSteps[s] = 1; }
+      var l = get('wf_log', '').split('|').filter(Boolean); l.push(s); set('wf_log', l.slice(-14).join('|'));
+    },
+    error: function (m) { errs[m] = 1; render(); },
+  };
+  window.addEventListener('error', function (e) { WF.error((e.message || 'error') + ' @' + (e.filename || '').split('/').pop() + ':' + e.lineno); });
+  window.addEventListener('unhandledrejection', function (e) { var r = e.reason; WF.error('promise: ' + (r && (r.name + ': ' + r.message) || r)); });
   box.addEventListener('click', function () { box.hidden = true; });
+  WF.step('열림');
+  if (lines.length) document.addEventListener('DOMContentLoaded', render);
 })();
 </script>
 <script src="themes.js"></script>
