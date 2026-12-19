@@ -7,9 +7,9 @@
 - 사람 오려내기, 피부·잡티 보정, 색감은 모두 기기 안에서 처리돼요 (사진은 어디로도 보내지 않아요)
 
 ## 사용한 오픈소스 · 자료
-- 사람 오려내기: [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting) (GPL-3.0)
+- 사람 오려내기: [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting) (GPL-3.0) — 모델 사본: `assets/rvm/`
 - 얼굴 위치·사람 영역: [MediaPipe](https://github.com/google-ai-edge/mediapipe) (Apache-2.0)
 - 실행 엔진: [TensorFlow.js](https://github.com/tensorflow/tfjs) (Apache-2.0)
-- 필름 색감표: RawTherapee Film Simulation Collection — Pat David, Pavlov Dmitry, Michael Ezra (CC BY-SA 4.0), [cedeber/hald-clut](https://github.com/cedeber/hald-clut)
+- 필름 색감표: RawTherapee Film Simulation Collection — Pat David, Pavlov Dmitry, Michael Ezra (CC BY-SA 4.0), [cedeber/hald-clut](https://github.com/cedeber/hald-clut) — 색감표 사본: `assets/lut/` (원본 그대로, 이름만 바꿈)
 - 피부 보정 방식 참고: [gpupixel](https://github.com/pixpark/gpupixel) (Apache-2.0)
 - 글꼴: Google Fonts (SIL Open Font License)

@@ -9,32 +9,33 @@
 // =====================================================================
 (function () {
 const PB = window.PB;
-const LUT_BASE = 'https://raw.githubusercontent.com/cedeber/hald-clut/master/HaldCLUT/Film%20Simulation/';
+// 필름 색감표 사본 (RawTherapee Film Simulation, CC BY-SA 4.0 — 원본: github.com/cedeber/hald-clut)
+const LUT_BASE = 'assets/lut/';
 
 PB.TONES = [
   { id: 'base', name: '테마 기본', sub: '' },   // 테마마다 다름 (아래 THEME_TONES)
   { id: 'airy',  name: '뽀얀 청량', sub: '밝고 시원하게',
-    src: 'Color/Fuji/Fuji%20400H%202.png', amount: 0.9, ev: 0.25, wb: [0.96, 1, 1.05], glow: 0.2 },
+    src: 'fuji-400h-2.png', amount: 0.9, ev: 0.25, wb: [0.96, 1, 1.05], glow: 0.2 },
   { id: 'clean', name: '맑은 컬러', sub: '깨끗하고 자연스럽게',
-    src: 'Color/Kodak/Kodak%20Portra%20160%20NC%202.png', amount: 0.9, ev: 0.12, sat: 1.08 },
+    src: 'kodak-portra-160nc-2.png', amount: 0.9, ev: 0.12, sat: 1.08 },
   { id: 'peach', name: '화사 웜', sub: '따뜻하고 화사하게',
-    src: 'Color/Kodak/Kodak%20Portra%20400%202.png', amount: 0.8, ev: 0.2, wb: [1.05, 0.99, 0.92], glow: 0.15 },
+    src: 'kodak-portra-400-2.png', amount: 0.8, ev: 0.2, wb: [1.05, 0.99, 0.92], glow: 0.15 },
   { id: 'crisp', name: '또렷 선명', sub: '또렷하고 깔끔하게',
-    src: 'Color/Fuji/Fuji%20Provia%20100F.png', amount: 0.8, ev: 0.05, wb: [0.98, 1, 1.03], sat: 0.95, sharpen: 0.5, clarity: 0.22 },
+    src: 'fuji-provia-100f.png', amount: 0.8, ev: 0.05, wb: [0.98, 1, 1.03], sat: 0.95, sharpen: 0.5, clarity: 0.22 },
   { id: 'bw',    name: '클래식 흑백', sub: '밝은 흑백 부스',
-    src: 'Black%20and%20White/Ilford/Ilford%20HP5%20Plus%20400.png', ev: 0.25, wb: [1.08, 1, 0.92], glow: 0.1 },
+    src: 'ilford-hp5-plus-400.png', ev: 0.25, wb: [1.08, 1, 0.92], glow: 0.1 },
 ];
 
 // 테마마다 처음부터 입혀지는 기본 색감
 PB.THEME_TONES = {
-  christmas: { sub: '따뜻하고 포근하게', src: 'Color/Kodak/Kodak%20Portra%20400%202.png', amount: 0.6, ev: 0.1, wb: [1.04, 1, 0.94], sat: 0.98, glow: 0.08 },
-  birthday:  { sub: '화사하고 밝게', src: 'Color/Kodak/Kodak%20Portra%20400%202.png', amount: 0.5, ev: 0.22, wb: [1.02, 0.99, 0.97], glow: 0.15 },
-  spring:    { sub: '뽀얀 핑크빛', src: 'Color/Fuji/Fuji%20400H%202.png', amount: 0.7, ev: 0.2, wb: [1.02, 0.97, 1.02], glow: 0.15 },
-  summer:    { sub: '맑고 시원하게', src: 'Color/Kodak/Kodak%20Portra%20160%20NC%202.png', amount: 0.7, ev: 0.15, wb: [0.95, 1, 1.06], sat: 1.06 },
-  vintage:   { sub: '살짝 바랜 옛날 필름', src: 'Color/Kodak/Kodak%20Portra%20160%20NC%202.png', amount: 0.85, ev: 0.05, wb: [1.05, 1, 0.9], sat: 0.8, lift: 0.06 },
-  newyear:   { sub: '선명하고 따뜻한 금빛', src: 'Color/Fuji/Fuji%20Provia%20100F.png', amount: 0.6, ev: 0.05, wb: [1.05, 1, 0.93], sat: 1.05, clarity: 0.12 },
-  graduation: { sub: '맑고 또렷하게', src: 'Color/Kodak/Kodak%20Portra%20160%20NC%202.png', amount: 0.75, ev: 0.12, wb: [1.0, 1, 1.0], sat: 1.04, glow: 0.06 },
-  love:      { sub: '부드러운 로즈빛', src: 'Color/Fuji/Fuji%20400H%202.png', amount: 0.6, ev: 0.18, wb: [1.03, 0.97, 1], glow: 0.15 },
+  christmas: { sub: '따뜻하고 포근하게', src: 'kodak-portra-400-2.png', amount: 0.6, ev: 0.1, wb: [1.04, 1, 0.94], sat: 0.98, glow: 0.08 },
+  birthday:  { sub: '화사하고 밝게', src: 'kodak-portra-400-2.png', amount: 0.5, ev: 0.22, wb: [1.02, 0.99, 0.97], glow: 0.15 },
+  spring:    { sub: '뽀얀 핑크빛', src: 'fuji-400h-2.png', amount: 0.7, ev: 0.2, wb: [1.02, 0.97, 1.02], glow: 0.15 },
+  summer:    { sub: '맑고 시원하게', src: 'kodak-portra-160nc-2.png', amount: 0.7, ev: 0.15, wb: [0.95, 1, 1.06], sat: 1.06 },
+  vintage:   { sub: '살짝 바랜 옛날 필름', src: 'kodak-portra-160nc-2.png', amount: 0.85, ev: 0.05, wb: [1.05, 1, 0.9], sat: 0.8, lift: 0.06 },
+  newyear:   { sub: '선명하고 따뜻한 금빛', src: 'fuji-provia-100f.png', amount: 0.6, ev: 0.05, wb: [1.05, 1, 0.93], sat: 1.05, clarity: 0.12 },
+  graduation: { sub: '맑고 또렷하게', src: 'kodak-portra-160nc-2.png', amount: 0.75, ev: 0.12, wb: [1.0, 1, 1.0], sat: 1.04, glow: 0.06 },
+  love:      { sub: '부드러운 로즈빛', src: 'fuji-400h-2.png', amount: 0.6, ev: 0.18, wb: [1.03, 0.97, 1], glow: 0.15 },
 };
 let curTheme = 'christmas';
 PB.setToneTheme = (id) => { curTheme = id; const b = PB.TONES[0]; b.sub = PB.THEME_TONES[id].sub; };

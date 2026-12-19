@@ -19,7 +19,8 @@ const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segment
 const FACE_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task';
 const TF_URL = 'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js';
 const TF_GPU_URL = 'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgpu@4.22.0/dist/tf-backend-webgpu.min.js';
-const RVM_URL = 'https://peterl1n.github.io/RobustVideoMatting/model/model.json';
+// 오려내기 모델 사본 (Robust Video Matting, GPL-3.0 — 원본: peterl1n.github.io/RobustVideoMatting)
+const RVM_URL = new URL('assets/rvm/model.json', location.href).href;
 
 // 찍은 사진 크기 (RVM이 32의 배수를 좋아함)
 PB.RAW_SIZE = (A) => (A >= 1 ? [1408, 1056] : [1056, 1408]);
