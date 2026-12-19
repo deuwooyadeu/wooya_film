@@ -75,7 +75,7 @@ function loadMatte() {
     if (!ok) throw new Error('webgpu backend unavailable');
     await tf.ready();
     AI.rvm = await tf.loadGraphModel(RVM_URL);
-    for (const [w, h] of [PB.RAW_SIZE(4 / 3), PB.RAW_SIZE(3 / 4)]) await runRVM(newCanvas(w, h), 1);
+    await runRVM(newCanvas(...PB.LIVE_SIZE(4 / 3)), 1);   // 준비 운동은 작은 크기 하나만 (메모리 절약)
     AI.matte = 'ready';
   })().catch((e) => { console.warn('RVM failed, using MediaPipe', e); AI.matte = 'error'; });
   return AI.mattePromise;

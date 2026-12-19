@@ -48,23 +48,18 @@ const shoulder = (x, k = 0.8) => (x <= k ? x : k + (1 - k) * (1 - Math.exp(-(x -
 function lutFromHald({ width: w, height: h, data }) {
   const L = Math.round(Math.cbrt(w));
   if (L * L * L !== w || w !== h) throw new Error('Not a HaldCLUT');
-  const N = L * L, out = new Float32Array(N * N * N * 3);
-  for (let b = 0, o = 0; b < N; b++) for (let g = 0; g < N; g++) for (let r = 0; r < N; r++, o += 3) {
-    const p = (r + g * N + b * N * N) * 4;
-    out[o] = data[p] / 255; out[o + 1] = data[p + 1] / 255; out[o + 2] = data[p + 2] / 255;
-  }
-  return { N, data: out };
+  return { N: L * L, data, stride: 4, k: 1 / 255 };   // 8비트 RGBA 그대로 (메모리 절약)
 }
 function sample(L, r, g, b, out) {
-  const N = L.N, d = L.data, s = N - 1, N2 = N * N;
+  const N = L.N, d = L.data, s = N - 1, N2 = N * N, st = L.stride || 3, k = L.k || 1;
   r = Math.min(Math.max(r, 0), 1) * s; g = Math.min(Math.max(g, 0), 1) * s; b = Math.min(Math.max(b, 0), 1) * s;
   const r0 = Math.min(r | 0, N - 2), g0 = Math.min(g | 0, N - 2), b0 = Math.min(b | 0, N - 2), fr = r - r0, fg = g - g0, fb = b - b0;
-  const i000 = (r0 + g0 * N + b0 * N2) * 3, i010 = i000 + N * 3, i001 = i000 + N2 * 3, i011 = i001 + N * 3;
+  const i000 = (r0 + g0 * N + b0 * N2) * st, i010 = i000 + N * st, i001 = i000 + N2 * st, i011 = i001 + N * st;
   for (let c = 0; c < 3; c++) {
-    const c00 = d[i000 + c] + (d[i000 + 3 + c] - d[i000 + c]) * fr, c10 = d[i010 + c] + (d[i010 + 3 + c] - d[i010 + c]) * fr;
-    const c01 = d[i001 + c] + (d[i001 + 3 + c] - d[i001 + c]) * fr, c11 = d[i011 + c] + (d[i011 + 3 + c] - d[i011 + c]) * fr;
+    const c00 = d[i000 + c] + (d[i000 + st + c] - d[i000 + c]) * fr, c10 = d[i010 + c] + (d[i010 + st + c] - d[i010 + c]) * fr;
+    const c01 = d[i001 + c] + (d[i001 + st + c] - d[i001 + c]) * fr, c11 = d[i011 + c] + (d[i011 + st + c] - d[i011 + c]) * fr;
     const c0 = c00 + (c10 - c00) * fg;
-    out[c] = c0 + (c01 + (c11 - c01) * fg - c0) * fb;
+    out[c] = (c0 + (c01 + (c11 - c01) * fg - c0) * fb) * k;
   }
   return out;
 }

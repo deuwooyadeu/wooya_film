@@ -118,7 +118,7 @@ async function startCamera() {
     if (token !== cam.token) return;
     const msg = e && e.name === 'NotAllowedError'
       ? '카메라 사용이 막혀 있어요.\n아이폰 설정 › Safari › 카메라 › ‘허용’으로 바꾼 뒤\n다시 시도해 주세요.'
-      : e && e.name === 'NotFoundError' ? '카메라를 찾을 수 없어요.' : '카메라를 켜지 못했어요.';
+      : e && e.name === 'NotFoundError' ? '카메라를 찾을 수 없어요.' : '카메라를 켜지 못했어요.\n(' + ((e && (e.name + ': ' + e.message)) || e) + ')';
     camMsg(msg, true);
   }
 }
@@ -674,5 +674,5 @@ $('#btn-restart').addEventListener('click', () => { state.photos = []; show('scr
 buildThemeList();
 applyTheme(0);
 ensureFonts();
-setTimeout(() => { AI.load(); PB.loadTone(state.tone).then(() => setTimeout(PB.loadAllTones, 3000)); }, 400);
+setTimeout(() => { AI.load(); PB.loadTone(state.tone); }, 400);
 })();
