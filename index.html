@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="wooya film">
+<meta name="theme-color" content="#7a1a1e">
+<title>wooya film</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500;1,600&family=Gowun+Batang:wght@400;700&family=Gowun+Dodum&family=Pacifico&family=Pinyon+Script&family=Playfair+Display:ital,wght@0,600;1,600&family=Jua&family=Gaegu:wght@700&family=Nanum+Pen+Script&family=Nanum+Brush+Script&family=Courier+Prime:wght@700&family=Caveat:wght@700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- ① 시작 -->
+<section class="screen active" id="screen-start">
+  <div class="start-card">
+    <h1 class="brand">wooya film</h1>
+    <p class="brand-handle">@wooya_film · photobooth</p>
+
+    <div class="divider"><span>테마</span></div>
+    <div class="theme-list" id="theme-list"></div>
+
+    <div class="divider"><span>사진 배치</span></div>
+    <div class="layout-options">
+      <button class="layout-opt" data-layout="one"><span class="mini mini-one"><i></i></span><b>1컷</b><small>한 장 크게</small></button>
+      <button class="layout-opt" data-layout="two"><span class="mini mini-two"><i></i><i></i></span><b>2컷</b><small>위아래</small></button>
+      <button class="layout-opt selected" data-layout="strip"><span class="mini mini-strip"><i></i><i></i><i></i><i></i></span><b>4컷</b><small>세로 띠</small></button>
+      <button class="layout-opt" data-layout="grid"><span class="mini mini-grid"><i></i><i></i><i></i><i></i></span><b>4컷</b><small>2×2</small></button>
+    </div>
+
+    <div class="divider"><span>타이머</span></div>
+    <div class="chips" id="timer-chips">
+      <button class="chip selected" data-timer="3">3초</button>
+      <button class="chip" data-timer="5">5초</button>
+      <button class="chip" data-timer="10">10초</button>
+    </div>
+
+    <button class="btn-primary" id="btn-start">촬영 시작</button>
+  </div>
+</section>
+
+<!-- ①-2 프레임 고르기 (찍기 전) -->
+<section class="screen" id="screen-pick">
+  <header class="topbar">
+    <button class="icon-btn" id="btn-pick-back" aria-label="처음으로">←</button>
+    <div class="topbar-title">프레임 고르기</div>
+    <span class="icon-btn ghost"></span>
+  </header>
+  <div class="pick-wrap">
+    <div class="frame-grid pick-grid" id="pick-grid"></div>
+    <div class="pick-go"><button class="btn-primary" id="btn-pick-go">이 프레임으로 찍기 📸</button></div>
+  </div>
+</section>
+
+<!-- ② 촬영 -->
+<section class="screen" id="screen-shoot">
+  <header class="topbar">
+    <button class="icon-btn" id="btn-home" aria-label="처음으로">✕</button>
+    <div class="counter"><span id="shot-num">1</span><em>/</em><span id="shot-total">4</span></div>
+    <button class="icon-btn" id="btn-flip" aria-label="카메라 전환">⟲</button>
+  </header>
+
+  <div class="shoot-layout">
+    <div class="tablet" id="tablet">
+      <span class="tablet-cam"><i></i><i></i></span>
+      <div class="viewport" id="viewport">
+        <video id="video" playsinline muted autoplay></video>
+        <canvas id="live"></canvas>
+        <img id="captured" alt="">
+        <div class="countdown" id="countdown"></div>
+        <div class="flash" id="flash"></div>
+        <div class="processing" id="processing" hidden><div class="spinner"></div><p>예쁘게 보정하는 중…</p></div>
+        <div class="cam-msg" id="cam-msg" hidden>
+          <p id="cam-msg-text">카메라를 켜는 중이에요…</p>
+          <button class="btn-small" id="btn-cam-retry" hidden>다시 시도</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="shoot-side">
+      <div class="toggles">
+        <button class="bg-toggle" id="btn-bg"><span class="dot"></span><span id="bg-label">배경 바꾸기 준비 중…</span></button>
+      </div>
+      <div class="thumbs" id="thumbs"></div>
+      <div class="controls">
+        <button class="shutter" id="btn-shutter" aria-label="찍기"><span></span></button>
+        <div class="after-shot" id="after-shot" hidden>
+          <button class="btn-ghost" id="btn-retake">↺ 다시 찍기</button>
+          <button class="btn-primary" id="btn-next">다음 →</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ③ 보정 고르기 -->
+<section class="screen" id="screen-tone">
+  <header class="topbar">
+    <button class="icon-btn" id="btn-tone-back" aria-label="다시 찍기">←</button>
+    <div class="topbar-title">보정 고르기</div>
+    <span class="icon-btn ghost"></span>
+  </header>
+  <div class="panel-layout">
+    <div class="preview-wrap"><canvas id="tone-preview"></canvas></div>
+    <div class="panel">
+      <p class="script panel-script">pick your tone</p>
+      <div class="tone-grid" id="tone-grid"></div>
+      <div class="opt-row">
+        <span class="opt-label">배경</span>
+        <div class="seg" id="seg-bg">
+          <button data-bg="theme" class="selected">테마색</button>
+          <button data-bg="white">흰색</button>
+          <button data-bg="off">찍은 그대로</button>
+        </div>
+      </div>
+      <button class="btn-primary" id="btn-to-frame">다음 →</button>
+    </div>
+  </div>
+</section>
+
+<!-- ④ 프레임 꾸미기 -->
+<section class="screen" id="screen-frame">
+  <header class="topbar">
+    <button class="icon-btn" id="btn-frame-back" aria-label="보정 다시 고르기">←</button>
+    <div class="topbar-title">마무리</div>
+    <span class="icon-btn ghost"></span>
+  </header>
+  <div class="panel-layout">
+    <div class="preview-wrap"><canvas id="frame-preview"></canvas></div>
+    <div class="panel">
+      <p class="script panel-script">almost done</p>
+      <p class="panel-sub">프레임에 들어갈 글씨만 고칠 수 있어요</p>
+      <button class="btn-ghost reroll" id="btn-reroll" hidden>🎲 다시 뽑기</button>
+      <div class="opt-row">
+        <span class="opt-label">문구</span>
+        <input class="text-in" id="in-title" maxlength="24" autocomplete="off">
+      </div>
+      <div class="opt-row">
+        <span class="opt-label">날짜</span>
+        <input class="text-in" id="in-date" maxlength="20" autocomplete="off">
+      </div>
+      <button class="btn-primary" id="btn-make">사진 완성하기 ✦</button>
+    </div>
+  </div>
+</section>
+
+<!-- ⑤ 완성 -->
+<section class="screen" id="screen-done">
+  <div class="done-wrap">
+    <p class="script">ta-da!</p>
+    <div class="done-img-wrap"><img id="done-img" alt="완성된 사진"></div>
+    <button class="btn-primary" id="btn-save">사진첩에 저장하기</button>
+    <p class="fine">저장 창이 뜨면 <b>‘이미지 저장’</b>을 눌러 주세요.<br>안 되면 사진을 꾹 눌러 ‘사진 앱에 저장’을 고르면 돼요.</p>
+    <div class="done-actions">
+      <button class="btn-ghost" id="btn-edit-again">← 다시 꾸미기</button>
+      <button class="btn-ghost" id="btn-restart">처음부터 ↺</button>
+    </div>
+  </div>
+</section>
+
+<div class="busy" id="busy" hidden><div class="spinner"></div><p id="busy-text">만드는 중…</p></div>
+
+<script src="themes.js"></script>
+<script src="frames.js"></script>
+<script src="vision.js"></script>
+<script src="colors.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

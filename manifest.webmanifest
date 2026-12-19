@@ -1,0 +1,23 @@
+{
+  "name": "wooya film",
+  "short_name": "wooya film",
+  "description": "테마를 골라 1·2·4컷 사진을 찍고, 배경과 색감을 바꿔 저장해요.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#7a1a1e",
+  "theme_color": "#7a1a1e",
+  "icons": [
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

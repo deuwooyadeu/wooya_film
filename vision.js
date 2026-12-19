@@ -1,0 +1,585 @@
+'use strict';
+// =====================================================================
+//  AI: 사람 오려내기(배경 바꾸기) · 얼굴 찾기 · 피부/얼굴형 보정
+//  모델은 처음 한 번 인터넷에서 받고, 계산은 전부 기기 안에서 해요.
+//
+//  참고한 오픈소스
+//  - 사람 오려내기: Robust Video Matting (PeterL1n/RobustVideoMatting, GPL-3.0)
+//    + 합성: 빛 번짐(light wrap)·바닥 그림자·공통 질감 (합성 실무 기법)
+//  - 피부: gpupixel BeautyFace(Apache-2.0)·MagicCamera·GPUImageBeautify 방식의
+//    국소 평균/분산(Lee) 필터 + 모공 되살리기 + 로그 곡선 밝히기
+//  - 얼굴형: gpupixel FaceReshape(Apache-2.0)의 턱선·눈 변형을 부드러운 커널로
+// =====================================================================
+(function () {
+const PB = window.PB;
+const newCanvas = PB.newCanvas;
+const VER = '1.5.0';
+const BASE = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}`;
+const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+const FACE_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task';
+const TF_URL = 'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js';
+const TF_GPU_URL = 'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgpu@4.22.0/dist/tf-backend-webgpu.min.js';
+const RVM_URL = 'https://peterl1n.github.io/RobustVideoMatting/model/model.json';
+
+// 찍은 사진 크기 (RVM이 32의 배수를 좋아함)
+PB.RAW_SIZE = (A) => (A >= 1 ? [1408, 1056] : [1056, 1408]);
+
+const AI = PB.AI = { state: 'idle', matte: 'idle', live: null, still: null, face: null, rvm: null, listeners: [] };
+function notify() { AI.listeners.forEach((f) => f(AI.state)); }
+AI.on = (f) => AI.listeners.push(f);
+
+async function create(Cls, fs, opts) {
+  try {
+    return await Cls.createFromOptions(fs, { ...opts, baseOptions: { ...opts.baseOptions, delegate: 'GPU' } });
+  } catch (e) {
+    return await Cls.createFromOptions(fs, { ...opts, baseOptions: { ...opts.baseOptions, delegate: 'CPU' } });
+  }
+}
+function loadScript(src) {
+  return new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = src; s.async = true; s.onload = res; s.onerror = rej;
+    document.head.appendChild(s);
+  });
+}
+AI.load = function () {
+  if (AI.promise) return AI.promise;
+  AI.state = 'loading'; notify();
+  AI.promise = (async () => {
+    const m = await import(`${BASE}/vision_bundle.mjs`);
+    const fs = await m.FilesetResolver.forVisionTasks(`${BASE}/wasm`);
+    const segOpts = { baseOptions: { modelAssetPath: SEG_MODEL }, outputConfidenceMasks: true, outputCategoryMask: false };
+    AI.live = await create(m.ImageSegmenter, fs, { ...segOpts, runningMode: 'VIDEO' });
+    AI.still = await create(m.ImageSegmenter, fs, { ...segOpts, runningMode: 'IMAGE' });
+    AI.face = await create(m.FaceLandmarker, fs, { baseOptions: { modelAssetPath: FACE_MODEL }, runningMode: 'IMAGE', numFaces: 6 });
+    AI.faceLive = await create(m.FaceLandmarker, fs, { baseOptions: { modelAssetPath: FACE_MODEL }, runningMode: 'VIDEO', numFaces: 6 });
+    const warm = newCanvas(96, 96);
+    warm.getContext('2d').fillRect(0, 0, 96, 96);
+    try { AI.still.segment(warm, () => {}); AI.face.detect(warm); } catch (e) { /* 무시 */ }
+    AI.state = 'ready'; notify();
+    loadMatte();
+  })().catch((e) => { console.warn('AI load failed', e); AI.state = 'error'; notify(); });
+  return AI.promise;
+};
+
+// ---------------------------------------------------------------- RVM (머리카락까지 오려내는 모델)
+// WebGPU가 있는 기기(iOS 26 이상 사파리 등)에서만 씀. 없으면 MediaPipe로 대신해요.
+function loadMatte() {
+  if (AI.mattePromise) return AI.mattePromise;
+  if (!('gpu' in navigator)) { AI.matte = 'unsupported'; return (AI.mattePromise = Promise.resolve()); }
+  AI.matte = 'loading';
+  AI.mattePromise = (async () => {
+    if (!window.tf) await loadScript(TF_URL);
+    await loadScript(TF_GPU_URL);
+    const ok = await tf.setBackend('webgpu');
+    if (!ok) throw new Error('webgpu backend unavailable');
+    await tf.ready();
+    AI.rvm = await tf.loadGraphModel(RVM_URL);
+    for (const [w, h] of [PB.RAW_SIZE(4 / 3), PB.RAW_SIZE(3 / 4)]) await runRVM(newCanvas(w, h), 1);
+    AI.matte = 'ready';
+  })().catch((e) => { console.warn('RVM failed, using MediaPipe', e); AI.matte = 'error'; });
+  return AI.mattePromise;
+}
+async function runRVM(cv, iters = 2) {
+  const px = cv.getContext('2d').getImageData(0, 0, cv.width, cv.height);
+  const src = tf.tidy(() => tf.browser.fromPixels(px).toFloat().div(255).expandDims(0));
+  const dsr = tf.scalar(0.5);
+  let rec = [tf.scalar(0), tf.scalar(0), tf.scalar(0), tf.scalar(0)], fgr = null, pha = null;
+  for (let i = 0; i < iters; i++) {
+    const out = await AI.rvm.executeAsync(
+      { src, r1i: rec[0], r2i: rec[1], r3i: rec[2], r4i: rec[3], downsample_ratio: dsr },
+      ['fgr', 'pha', 'r1o', 'r2o', 'r3o', 'r4o']);
+    tf.dispose([fgr, pha, ...rec].filter(Boolean));
+    [fgr, pha, ...rec] = out;
+  }
+  const alpha = await pha.data(), fg = await fgr.data();
+  tf.dispose([src, dsr, fgr, pha, ...rec]);
+  return { alpha, fg };
+}
+
+// ---------------------------------------------------------------- 도우미
+function writeAlpha(cv, arr, w, h, lo = 0.38, span = 0.42) {
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; cv._id = null; }
+  const g = cv.getContext('2d');
+  const id = cv._id || (cv._id = g.createImageData(w, h));
+  const d = id.data;
+  for (let i = 0, j = 3; i < arr.length; i++, j += 4) {
+    let v = (arr[i] - lo) / span;
+    v = v < 0 ? 0 : v > 1 ? 1 : v;
+    d[j] = v * v * (3 - 2 * v) * 255;
+  }
+  g.putImageData(id, 0, 0);
+}
+function blurCanvas(src, radius) {
+  const f = Math.max(1, radius);
+  const w = Math.max(1, Math.round(src.width / f)), h = Math.max(1, Math.round(src.height / f));
+  const small = newCanvas(w, h), sg = small.getContext('2d');
+  sg.imageSmoothingQuality = 'high';
+  sg.drawImage(src, 0, 0, w, h);
+  const out = newCanvas(src.width, src.height), og = out.getContext('2d');
+  og.imageSmoothingQuality = 'high';
+  og.drawImage(small, 0, 0, src.width, src.height);
+  return out;
+}
+PB.blurCanvas = blurCanvas;
+
+// 빠른 상자 흐림(반지름과 무관하게 O(N)). 3번 돌리면 가우시안에 가까움 (σ ≈ r)
+function boxPass(src, dst, w, h, r, horiz) {
+  const n = horiz ? w : h, m = horiz ? h : w, step = horiz ? 1 : w, lstep = horiz ? w : 1;
+  const inv = 1 / (2 * r + 1);
+  for (let j = 0; j < m; j++) {
+    const base = j * lstep;
+    let acc = 0;
+    for (let k = -r; k <= r; k++) acc += src[base + Math.min(n - 1, Math.max(0, k)) * step];
+    for (let i = 0; i < n; i++) {
+      dst[base + i * step] = acc * inv;
+      const add = Math.min(n - 1, i + r + 1), sub = Math.max(0, i - r);
+      acc += src[base + add * step] - src[base + sub * step];
+    }
+  }
+}
+function blurF(arr, w, h, r, passes = 3) {
+  r = Math.max(1, Math.round(r));
+  const a = Float32Array.from(arr), tmp = new Float32Array(arr.length);
+  for (let p = 0; p < passes; p++) { boxPass(a, tmp, w, h, r, true); boxPass(tmp, a, w, h, r, false); }
+  return a;
+}
+const smooth01 = (e0, e1, x) => { const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
+
+// ---------------------------------------------------------------- 실시간 미리보기용 (MediaPipe)
+const live = { small: newCanvas(384, 288), mask: newCanvas(384, 288), last: 0 };
+AI.liveMask = function (src, vw, vh) {
+  if (AI.state !== 'ready' || !vw || !vh) return null;
+  const sw = 384, sh = Math.round((384 * vh) / vw);
+  if (live.small.width !== sw || live.small.height !== sh) { live.small.width = sw; live.small.height = sh; }
+  live.small.getContext('2d').drawImage(src, 0, 0, sw, sh);
+  let ts = performance.now();
+  if (ts <= live.last) ts = live.last + 1;
+  live.last = ts;
+  let ok = false;
+  try {
+    AI.live.segmentForVideo(live.small, ts, (r) => {
+      const m = r.confidenceMasks && r.confidenceMasks[0];
+      if (!m) return;
+      // 미리보기는 테두리를 부드럽게 + 앞 화면과 섞어서 깜빡임 줄이기
+      const a = m.getAsFloat32Array();
+      if (!live.prev || live.prev.length !== a.length) live.prev = Float32Array.from(a);
+      const pv = live.prev;
+      for (let i = 0; i < a.length; i++) pv[i] = pv[i] * 0.45 + a[i] * 0.55;
+      writeAlpha(live.mask, pv, m.width, m.height, 0.3, 0.45);
+      ok = true;
+    });
+  } catch (e) { console.warn(e); }
+  return ok ? live.mask : null;
+};
+
+// ---------------------------------------------------------------- 찍기 전 화면도 저장 사진과 같은 과정으로
+// RVM은 원래 동영상용이라 앞 화면의 기억(rec)을 이어 쓰면 더 안정적이에요.
+PB.LIVE_SIZE = (A) => (A >= 1 ? [640, 480] : [480, 640]);
+PB.LIVE_DS = 0.8;   // 미리보기 안쪽 해상도를 저장 사진과 비슷하게 (맥 시험: 초당 약 7장)
+let liveRec = null, liveTs = 0;
+AI.resetLive = function () { if (liveRec) { tf.dispose(liveRec); liveRec = null; } };
+AI.liveFrame = async function (cv, wantMatte) {
+  const W = cv.width, H = cv.height, frame = { raw: cv, alpha: null, fg: null, faces: [], analyzed: true };
+  let ts = performance.now(); if (ts <= liveTs) ts = liveTs + 1; liveTs = ts;
+  if (AI.state === 'ready') {
+    try {
+      const res = AI.faceLive.detectForVideo(cv, ts);
+      frame.faces = (res.faceLandmarks || []).map((l) => l.map((p) => ({ x: p.x * W, y: p.y * H })));
+    } catch (e) { /* 얼굴 못 찾으면 보정 없이 */ }
+  }
+  if (wantMatte && AI.matte === 'ready') {
+    const px = cv.getContext('2d').getImageData(0, 0, W, H);
+    const src = tf.tidy(() => tf.browser.fromPixels(px).toFloat().div(255).expandDims(0));
+    const dsr = tf.scalar(PB.LIVE_DS || 0.5);
+    if (!liveRec || liveRec._w !== W) { AI.resetLive(); liveRec = [tf.scalar(0), tf.scalar(0), tf.scalar(0), tf.scalar(0)]; liveRec._w = W; }
+    const out = await AI.rvm.executeAsync(
+      { src, r1i: liveRec[0], r2i: liveRec[1], r3i: liveRec[2], r4i: liveRec[3], downsample_ratio: dsr },
+      ['fgr', 'pha', 'r1o', 'r2o', 'r3o', 'r4o']);
+    tf.dispose([src, dsr, ...liveRec]);
+    const [fgr, pha, ...rec] = out;
+    liveRec = rec; liveRec._w = W;
+    const alpha = await pha.data(), fg = await fgr.data();
+    tf.dispose([fgr, pha]);
+    for (let i = 0; i < alpha.length; i++) { const v = (alpha[i] - 0.02) / 0.96; alpha[i] = v < 0 ? 0 : v > 1 ? 1 : v; }
+    frame.alpha = alpha; frame.fg = fg;
+  }
+  return frame;
+};
+
+// ---------------------------------------------------------------- 찍은 사진 분석
+AI.analyze = async function (photo) {
+  if (photo.analyzed) return;
+  if (AI.state !== 'ready') await AI.load();
+  if (AI.state !== 'ready') return;
+  const raw = photo.raw, W = raw.width, H = raw.height;
+  if (AI.matte === 'loading') await Promise.race([AI.mattePromise, new Promise((r) => setTimeout(r, 15000))]);
+  photo.alpha = null; photo.fg = null;
+  if (AI.matte === 'ready') {
+    try {
+      const { alpha, fg } = await runRVM(raw, 2);
+      if (alpha.length === W * H) {
+        for (let i = 0; i < alpha.length; i++) { const v = (alpha[i] - 0.02) / 0.96; alpha[i] = v < 0 ? 0 : v > 1 ? 1 : v; }
+        photo.alpha = alpha; photo.fg = fg;
+      }
+    } catch (e) { console.warn('RVM run failed', e); }
+  }
+  if (!photo.alpha) {
+    try {
+      AI.still.segment(raw, (r) => {
+        const m = r.confidenceMasks && r.confidenceMasks[0];
+        if (!m) return;
+        const src = m.getAsFloat32Array();
+        let a = new Float32Array(W * H);
+        for (let i = 0; i < a.length; i++) a[i] = smooth01(0.38, 0.8, src[i]);
+        photo.alpha = blurF(a, W, H, W / 900, 2);
+      });
+    } catch (e) { console.warn(e); }
+  }
+  try {
+    const res = AI.face.detect(raw);
+    photo.faces = (res.faceLandmarks || []).map((l) => l.map((p) => ({ x: p.x * W, y: p.y * H })));
+  } catch (e) { console.warn(e); photo.faces = []; }
+  photo.analyzed = true;
+};
+
+// ---------------------------------------------------------------- 얼굴 기준점 (MediaPipe 478)
+const FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
+const EYE_R = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246];
+const EYE_L = [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466];
+const BROW_R = [46, 53, 52, 65, 55, 70, 63, 105, 66, 107];
+const BROW_L = [276, 283, 282, 295, 285, 300, 293, 334, 296, 336];
+const LIPS = [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146];
+// 턱선 (귀 → 턱 끝) 과 당기는 세기 (gpupixel 방식을 자연스럽게 다듬은 값)
+const JAW = [[132, 361, 0.02], [58, 288, 0.035], [172, 397, 0.05], [136, 365, 0.055], [150, 379, 0.05], [149, 378, 0.04], [176, 400, 0.03], [148, 377, 0.02]];
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const LEVEL = {
+  natural: { skin: 0.55, eps: 0.003, bright: 0.5, slim: 1.0, eye: 0.065, chin: 0.008 },
+  more:    { skin: 0.7,  eps: 0.0045, bright: 0.65, slim: 1.6, eye: 0.09, chin: 0.012 },
+};
+function bbox(f, idx, pad, W, H) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const i of idx) { const p = f[i]; x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); }
+  x0 = Math.max(0, Math.floor(x0 - pad)); y0 = Math.max(0, Math.floor(y0 - pad));
+  x1 = Math.min(W, Math.ceil(x1 + pad)); y1 = Math.min(H, Math.ceil(y1 + pad));
+  return { x: x0, y: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0) };
+}
+function path(g, pts, close) {
+  g.beginPath();
+  pts.forEach((p, k) => (k ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)));
+  if (close) g.closePath();
+}
+
+// ---- 잡티·여드름 지우기 (포토샵 '스팟 힐링'과 같은 생각)
+// 1) 작은 크기에서만 주변보다 어둡거나 붉게 튀는 점을 찾고 (큰 그늘·눈썹은 제외)
+// 2) 아주 진하고 붉지 않은 점(점·모반)은 남기고
+// 3) 점 자리를 주변 피부로 메움 (점 자리를 뺀 채로 흐린 '정규화 흐림')
+PB.HEAL = { dark: 0.045, red: 0.018, strength: 1 };
+const GRAIN = new Float32Array(4096).map(() => (Math.random() - 0.5) * 0.03);
+const grainAt = (i) => GRAIN[(i * 2654435761 >>> 0) & 4095];
+function healSpots(R, G, B, M, w, h, fw) {
+  const n = w * h, H = PB.HEAL;
+  const Y = new Float32Array(n), C = new Float32Array(n);
+  for (let i = 0; i < n; i++) { Y[i] = 0.299 * R[i] + 0.587 * G[i] + 0.114 * B[i]; C[i] = R[i] - G[i]; }
+  const rL = Math.max(3, fw * 0.032), rM = Math.max(2, fw * 0.012), rS = Math.max(1, fw * 0.0045);
+  const Yl = blurF(Y, w, h, rL), Cl = blurF(C, w, h, rL);
+  const Ym = blurF(Y, w, h, rM, 2), Cm = blurF(C, w, h, rM, 2);
+  const Ys = blurF(Y, w, h, rS, 2), Cs = blurF(C, w, h, rS, 2);
+  const spot = new Float32Array(n), hard = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const base = Math.max(0.06, Yl[i]);
+    const ds = (Yl[i] - Ys[i]) / base, dm = (Yl[i] - Ym[i]) / base;
+    const rs = Cs[i] - Cl[i], rm = Cm[i] - Cl[i];
+    // 안경테·속눈썹·입꼬리 그늘처럼 진하고 붉지 않은 것은 보호
+    if (rs < 0.03 && (Y[i] < 0.16 || ds > 0.3)) { hard[i] = 1; continue; }
+    if (M[i] < 0.5) continue;
+    // 동그란 점만: 중간 크기로 흐리면 거의 사라져야 함 (주름·수염 줄은 길어서 덜 사라짐)
+    const darkBlob = dm < ds * 0.55 ? (ds - H.dark) / 0.06 : 0;
+    const redBlob = rm < rs * 0.6 ? (rs - H.red) / 0.035 : 0;
+    const sc = Math.max(darkBlob, redBlob);
+    spot[i] = sc > 0 ? Math.min(1, sc) : 0;
+  }
+  const prot = blurF(hard, w, h, Math.max(1, fw * 0.014), 2);
+  for (let i = 0; i < n; i++) if (prot[i] > 0.04) spot[i] = 0;
+  // 주근깨처럼 점이 빽빽한 곳은 결이라서 약하게
+  const dens = blurF(spot, w, h, fw * 0.05);
+  const S = blurF(spot, w, h, Math.max(1, fw * 0.007), 2);
+  for (let i = 0; i < n; i++) {
+    const k = dens[i] > 0.45 ? Math.max(0, 1 - (dens[i] - 0.45) * 3) : 1;
+    S[i] = prot[i] > 0.04 ? 0 : Math.min(1, S[i] * 2.4) * k * H.strength * (M[i] > 0.3 ? 1 : M[i] / 0.3);
+  }
+  const keep = new Float32Array(n);
+  for (let i = 0; i < n; i++) keep[i] = (1 - Math.min(1, S[i] * 1.5)) * (M[i] > 0.35 && prot[i] < 0.04 ? 1 : 0);
+  const rF = Math.max(2, fw * 0.022);
+  const den = blurF(keep, w, h, rF);
+  const fills = [R, G, B].map((X) => {
+    const t = new Float32Array(n);
+    for (let i = 0; i < n; i++) t[i] = X[i] * keep[i];
+    return blurF(t, w, h, rF);
+  });
+  for (let i = 0; i < n; i++) {
+    if (S[i] < 0.01 || den[i] < 0.02) continue;         // 주변에 메울 피부가 충분하지 않으면 손대지 않음
+    const fr = fills[0][i] / den[i], fg = fills[1][i] / den[i], fb = fills[2][i] / den[i];
+    if (0.299 * fr + 0.587 * fg + 0.114 * fb < Y[i] - 0.01) continue;   // 잡티 지우기는 밝게만 (어둡게 만들지 않음)
+    const sw = S[i] * Math.min(1, den[i] / 0.25), gn = grainAt(i) * sw;
+    R[i] += (fr - R[i]) * sw + gn; G[i] += (fg - G[i]) * sw + gn; B[i] += (fb - B[i]) * sw + gn;
+  }
+  return S;
+}
+
+// ---- 피부: 국소 평균/분산 필터(Lee) + 모공 되살리기 + 톤 고르기 + 로그 곡선 밝히기
+function smoothSkin(src, faces, lv) {
+  const W = src.width, H = src.height;
+  const out = newCanvas(W, H), og = out.getContext('2d', { willReadFrequently: true });
+  og.drawImage(src, 0, 0);
+  for (const f of faces) {
+    const fw = dist(f[234], f[454]);
+    if (fw < 70) continue;
+    const b = bbox(f, FACE_OVAL, fw * 0.06, W, H), n = b.w * b.h;
+    const eyeW = (dist(f[33], f[133]) + dist(f[263], f[362])) / 2;
+    // 1) 피부 마스크 (얼굴 윤곽을 살짝 안으로, 눈·눈썹·입술·콧구멍 빼고)
+    const m = newCanvas(b.w, b.h), mg = m.getContext('2d');
+    mg.translate(-b.x, -b.y);
+    let cx = 0, cy = 0;
+    FACE_OVAL.forEach((i) => { cx += f[i].x; cy += f[i].y; });
+    cx /= FACE_OVAL.length; cy /= FACE_OVAL.length;
+    mg.fillStyle = '#fff';
+    path(mg, FACE_OVAL.map((i) => ({ x: f[i].x + (cx - f[i].x) * 0.04, y: f[i].y + (cy - f[i].y) * 0.04 })), true); mg.fill();
+    mg.globalCompositeOperation = 'destination-out';
+    mg.lineJoin = 'round'; mg.lineCap = 'round';
+    for (const idx of [EYE_R, EYE_L]) { path(mg, idx.map((i) => f[i]), true); mg.fill(); mg.lineWidth = eyeW * 0.35; mg.stroke(); }
+    for (const idx of [BROW_R, BROW_L]) { path(mg, idx.map((i) => f[i]), true); mg.fill(); mg.lineWidth = eyeW * 0.15; mg.stroke(); }
+    path(mg, LIPS.map((i) => f[i]), true); mg.fill(); mg.lineWidth = fw * 0.03; mg.stroke();
+    for (const i of [98, 327]) { mg.beginPath(); mg.arc(f[i].x, f[i].y, fw * 0.075, 0, 7); mg.fill(); }
+    path(mg, [98, 97, 2, 326, 327].map((i) => f[i]), false); mg.lineWidth = fw * 0.07; mg.stroke();
+    const md = mg.getImageData(0, 0, b.w, b.h).data;
+    let M = new Float32Array(n);
+    for (let i = 0; i < n; i++) M[i] = md[i * 4 + 3] / 255;
+    M = blurF(M, b.w, b.h, fw * 0.015);
+
+    // 2) 색 채널을 따로 꺼냄 (0~1)
+    const id = og.getImageData(b.x, b.y, b.w, b.h), d = id.data;
+    const R = new Float32Array(n), G = new Float32Array(n), B = new Float32Array(n);
+    for (let i = 0; i < n; i++) { R[i] = d[i * 4] / 255; G[i] = d[i * 4 + 1] / 255; B[i] = d[i * 4 + 2] / 255; }
+    const Sd = healSpots(R, G, B, M, b.w, b.h, fw);
+    if (PB.HEAL.debug) PB.HEAL.last = { S: Sd, M: M.slice(), b };
+    const rs = fw * 0.02, rd = Math.max(1, fw * 0.004), rc = fw * 0.04;
+    const res = [R, G, B].map((I) => {
+      const mean = blurF(I, b.w, b.h, rs);
+      const dev = new Float32Array(n);
+      for (let i = 0; i < n; i++) { const t = I[i] - mean[i]; dev[i] = t * t; }
+      const v = blurF(dev, b.w, b.h, rs);
+      const fine = blurF(I, b.w, b.h, rd, 2);
+      const S = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const a = v[i] / (v[i] + lv.eps);
+        S[i] = mean[i] + a * (I[i] - mean[i]) + 0.5 * (I[i] - fine[i]);
+      }
+      return S;
+    });
+    // 3) 섞기: 피부색 범위 + 어두운 곳 보호 + 마스크
+    const Y = new Float32Array(n), Cb = new Float32Array(n), Cr = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const r = R[i], g = G[i], bb = B[i];
+      const cr = 0.5 + 0.5 * r - 0.4187 * g - 0.0813 * bb, cb = 0.5 - 0.1687 * r - 0.3313 * g + 0.5 * bb;
+      const gate = smooth01(0.51, 0.55, cr) * (1 - smooth01(0.67, 0.71, cr)) * smooth01(0.31, 0.35, cb) * (1 - smooth01(0.51, 0.55, cb));
+      const dark = Math.min(1, Math.max(0, (r - 0.2) * 4));
+      M[i] *= (0.35 + 0.65 * gate) * dark;
+      const k = M[i] * lv.skin;
+      const nr = r + (res[0][i] - r) * k, ng = g + (res[1][i] - g) * k, nb = bb + (res[2][i] - bb) * k;
+      Y[i] = 0.299 * nr + 0.587 * ng + 0.114 * nb;
+      Cb[i] = 0.5 - 0.1687 * nr - 0.3313 * ng + 0.5 * nb;
+      Cr[i] = 0.5 + 0.5 * nr - 0.4187 * ng - 0.0813 * nb;
+    }
+    // 4) 톤 고르기: 색(Cb·Cr)만 더 넓게 고르게 → 얼룩·붉은기는 줄고 결은 남음
+    const Cb2 = blurF(Cb, b.w, b.h, rc), Cr2 = blurF(Cr, b.w, b.h, rc);
+    let crSum = 0, wSum = 0;
+    for (let i = 0; i < n; i++) { crSum += Cr2[i] * M[i]; wSum += M[i]; }
+    const crMean = wSum ? crSum / wSum : 0.58;
+    const beta = 2.2, lb = Math.log(beta);
+    for (let i = 0; i < n; i++) {
+      const mk = M[i];
+      if (mk < 0.003) continue;
+      let cb = Cb[i] + (Cb2[i] - Cb[i]) * 0.4 * mk;
+      let cr = Cr[i] + (Cr2[i] - Cr[i]) * 0.4 * mk;
+      cr -= 0.3 * mk * Math.max(0, cr - crMean);
+      let y = Y[i];
+      y += (Math.log(1 + (beta - 1) * y) / lb - y) * lv.bright * mk;
+      const o = i * 4;
+      d[o] = (y + 1.402 * (cr - 0.5)) * 255;
+      d[o + 1] = (y - 0.344136 * (cb - 0.5) - 0.714136 * (cr - 0.5)) * 255;
+      d[o + 2] = (y + 1.772 * (cb - 0.5)) * 255;
+    }
+    og.putImageData(id, b.x, b.y);
+  }
+  return out;
+}
+
+// ---- 얼굴형: 턱선을 중심선 쪽으로 부드럽게 당기고(가장자리 C1 연속 커널), 눈은 아주 조금 키움
+function warpFaces(cv, faces, lv) {
+  const W = cv.width, H = cv.height, g = cv.getContext('2d', { willReadFrequently: true });
+  for (const f of faces) {
+    const fw = dist(f[234], f[454]);
+    if (fw < 70) continue;
+    const A = f[168], Bp = f[152];
+    let ux = Bp.x - A.x, uy = Bp.y - A.y;
+    const ul = Math.hypot(ux, uy) || 1; ux /= ul; uy /= ul;
+    const axisDist = (p) => { const t = (p.x - A.x) * ux + (p.y - A.y) * uy; return Math.hypot(A.x + ux * t - p.x, A.y + uy * t - p.y); };
+    const hR = axisDist(f[132]), hL = axisDist(f[361]), hMax = Math.max(hR, hL) || 1;
+    const yaw = [Math.pow(hR / hMax, 2), Math.pow(hL / hMax, 2)];
+    const ctrl = [];
+    for (const [ir, il, s] of JAW) {
+      [ir, il].forEach((idx, side) => {
+        const P = f[idx];
+        const t = (P.x - A.x) * ux + (P.y - A.y) * uy;
+        const sc = s * lv.slim * yaw[side];
+        const dx = (A.x + ux * t - P.x) * sc, dy = (A.y + uy * t - P.y) * sc;
+        const mouth = side ? f[291] : f[61];
+        const R = Math.min(0.22 * fw, 0.9 * dist(P, mouth));
+        ctrl.push({ x: P.x, y: P.y, dx, dy, R2: R * R });
+      });
+    }
+    ctrl.push({ x: Bp.x, y: Bp.y, dx: (A.x - Bp.x) * lv.chin, dy: (A.y - Bp.y) * lv.chin, R2: Math.pow(0.2 * fw, 2) });
+    const eyes = [EYE_R, EYE_L].map((idx, k) => {
+      let x = 0, y = 0;
+      idx.forEach((i) => { x += f[i].x; y += f[i].y; });
+      const ew = k ? dist(f[263], f[362]) : dist(f[33], f[133]);
+      return { x: x / idx.length, y: y / idx.length, R2: ew * ew };
+    });
+    const b = bbox(f, FACE_OVAL, fw * 0.3, W, H);
+    const src = g.getImageData(b.x, b.y, b.w, b.h), sd = src.data;
+    const dst = g.createImageData(b.w, b.h), dd = dst.data;
+    for (let y = 0; y < b.h; y++) {
+      for (let x = 0; x < b.w; x++) {
+        let qx = b.x + x, qy = b.y + y;
+        for (const e of eyes) {
+          const vx = qx - e.x, vy = qy - e.y, r2 = (vx * vx + vy * vy) / e.R2;
+          if (r2 < 1) { const t = 1 - r2, k = 1 - lv.eye * t * t; qx = e.x + vx * k; qy = e.y + vy * k; }
+        }
+        let ox = 0, oy = 0, ws = 0;
+        for (const c of ctrl) {
+          const vx = qx - c.x, vy = qy - c.y, r2 = (vx * vx + vy * vy) / c.R2;
+          if (r2 < 1) { const t = 1 - r2, w = t * t; ox += c.dx * w; oy += c.dy * w; ws += w; }
+        }
+        const nm = ws > 1 ? ws : 1;
+        qx -= ox / nm; qy -= oy / nm;
+        let fx = qx - b.x, fy = qy - b.y;
+        fx = fx < 0 ? 0 : fx > b.w - 1.001 ? b.w - 1.001 : fx;
+        fy = fy < 0 ? 0 : fy > b.h - 1.001 ? b.h - 1.001 : fy;
+        const x0 = fx | 0, y0 = fy | 0, tx = fx - x0, ty = fy - y0;
+        const i00 = (y0 * b.w + x0) * 4, i10 = i00 + 4, i01 = i00 + b.w * 4, i11 = i01 + 4, o = (y * b.w + x) * 4;
+        for (let ch = 0; ch < 3; ch++) {
+          const top = sd[i00 + ch] + (sd[i10 + ch] - sd[i00 + ch]) * tx;
+          const bot = sd[i01 + ch] + (sd[i11 + ch] - sd[i01 + ch]) * tx;
+          dd[o + ch] = top + (bot - top) * ty;
+        }
+        dd[o + 3] = 255;
+      }
+    }
+    g.putImageData(dst, b.x, b.y);
+  }
+}
+
+// ---- 합성: 스튜디오 조명 배경 + 사람 색 맞추기 + 가장자리 다듬기 + 빛 번짐 + 그림자 + 공통 질감
+// (opts는 비교 시험용. 평소엔 전부 켜짐)
+PB.COMPOSE_OPTS = { studio: true, harmonize: true, edge: true };
+function compositeSolid(base, photo, color) {
+  const O = PB.COMPOSE_OPTS;
+  const W = base.width, H = base.height, n = W * H;
+  const [cr, cg, cb] = [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16));
+  const bd = base.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+  const fg = photo.fg;
+
+  // 3) 가장자리: 살짝 안쪽으로(남은 배경 테두리 제거) + 렌즈처럼 아주 약간 부드럽게
+  let A = photo.alpha;
+  if (O.edge) {
+    const t = new Float32Array(n);
+    for (let i = 0; i < n; i++) { const a = A[i]; t[i] = a >= 1 ? 1 : a <= 0 ? 0 : Math.pow(a, 1.25); }
+    const s = blurF(t, W, H, 1, 1);
+    for (let i = 0; i < n; i++) t[i] = (t[i] + s[i]) * 0.5;
+    A = t;
+  }
+
+  // 2) 사람 색 맞추기: 찍은 방의 조명 색(전체 평균의 치우침)을 절반쯤 걷어내고,
+  //    배경색 쪽으로 아주 살짝, 플래시처럼 그늘을 조금 밝게
+  let gR = 1, gG = 1, gB = 1, tR = 0, tG = 0, tB = 0;
+  if (O.harmonize) {
+    let sr = 0, sg = 0, sb = 0, c = 0;
+    for (let i = 0; i < n; i += 7) { sr += bd[i * 4]; sg += bd[i * 4 + 1]; sb += bd[i * 4 + 2]; c++; }
+    sr /= c; sg /= c; sb /= c;
+    const gray = (sr + sg + sb) / 3, k = 0.5, clamp = (v) => Math.min(1.12, Math.max(0.9, v));
+    gR = clamp(1 + (gray / sr - 1) * k); gG = clamp(1 + (gray / sg - 1) * k); gB = clamp(1 + (gray / sb - 1) * k);
+    const lum = 0.299 * cr + 0.587 * cg + 0.114 * cb;
+    tR = (cr - lum) * 0.05; tG = (cg - lum) * 0.05; tB = (cb - lum) * 0.05;
+  }
+  const lift = O.harmonize ? 0.25 : 0;
+
+  // 빛 번짐 · 그림자용
+  const inv = new Float32Array(n);
+  for (let i = 0; i < n; i++) inv[i] = 1 - A[i];
+  const wrap = blurF(inv, W, H, W * 0.012);
+  const sh = new Float32Array(n), shift = Math.round(H * 0.012);
+  for (let y = shift; y < H; y++) sh.set(A.subarray((y - shift) * W, (y - shift + 1) * W), y * W);
+  const shadow = blurF(sh, W, H, W * 0.035);
+
+  const out = newCanvas(W, H), og = out.getContext('2d');
+  const id = og.createImageData(W, H), d = id.data;
+  const cx = W * 0.5, cy = H * 0.4, rx = 1 / (W * 0.75), ry = 1 / (H * 0.75);
+  for (let y = 0, i = 0; y < H; y++) {
+    const dy = (y - cy) * ry;
+    for (let x = 0; x < W; x++, i++) {
+      const a = A[i], o = i * 4;
+      // 1) 배경: 같은 색이지만 가운데는 살짝 밝고 가장자리는 살짝 어둡게 (스튜디오 배경지 느낌)
+      let f = 1;
+      if (O.studio) { const dx = (x - cx) * rx, r2 = dx * dx + dy * dy; f = 1.05 - 0.17 * r2; f = f < 0.8 ? 0.8 : f; }
+      const shd = 1 - 0.1 * shadow[i] * (1 - a);
+      const br = cr * f * shd, bgc = cg * f * shd, bb = cb * f * shd;
+      if (a <= 0.001) {
+        const nz = (Math.random() - 0.5) * 4;
+        d[o] = br + nz; d[o + 1] = bgc + nz; d[o + 2] = bb + nz; d[o + 3] = 255;
+        continue;
+      }
+      let r = bd[o], g = bd[o + 1], b = bd[o + 2];
+      if (fg && a < 0.995) {
+        const k = O.edge ? smooth01(0.8, 0.995, a) : smooth01(0.7, 0.98, a);
+        r = fg[i * 3] * 255 + (r - fg[i * 3] * 255) * k;
+        g = fg[i * 3 + 1] * 255 + (g - fg[i * 3 + 1] * 255) * k;
+        b = fg[i * 3 + 2] * 255 + (b - fg[i * 3 + 2] * 255) * k;
+      }
+      if (O.harmonize) {
+        r = r * gR + tR; g = g * gG + tG; b = b * gB + tB;
+        r += lift * r * (255 - r) / 255 * (1 - r / 255);
+        g += lift * g * (255 - g) / 255 * (1 - g / 255);
+        b += lift * b * (255 - b) / 255 * (1 - b / 255);
+      }
+      const lw = a * wrap[i] * (O.edge ? 0.5 : 0.42);
+      r += (br - r) * lw; g += (bgc - g) * lw; b += (bb - b) * lw;
+      const nz = (Math.random() - 0.5) * 4;
+      d[o] = r * a + br * (1 - a) + nz;
+      d[o + 1] = g * a + bgc * (1 - a) + nz;
+      d[o + 2] = b * a + bb * (1 - a) + nz;
+      d[o + 3] = 255;
+    }
+  }
+  og.putImageData(id, 0, 0);
+  return out;
+}
+
+// ---------------------------------------------------------------- 한 컷 완성 (피부 → 배경 → 얼굴형)
+PB.compose = function (photo, bgColor, beauty) {
+  const useBg = !!(bgColor && photo.alpha);
+  const faces = photo.faces || [];
+  const lv = LEVEL[beauty];
+  const key = `${useBg ? bgColor : 'none'}|${lv && faces.length ? beauty : 'off'}`;
+  photo._comp = photo._comp || new Map();
+  if (photo._comp.has(key)) return photo._comp.get(key);
+  const raw = photo.raw;
+  const base = lv && faces.length ? smoothSkin(raw, faces, lv) : raw;
+  let out;
+  if (useBg) out = compositeSolid(base, photo, bgColor);
+  else { out = newCanvas(raw.width, raw.height); out.getContext('2d').drawImage(base, 0, 0); }
+  // 얼굴형은 건드리지 않음 (사용자 요청) — 피부톤만 보정
+  photo._comp.set(key, out);
+  return out;
+};
+})();
