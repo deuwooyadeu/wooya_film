@@ -180,7 +180,7 @@
   var safe = +get('wf_safe2', '0') || 0, prev = get('wf_log', '');
   if (get('wf_alive', '0') === '1') {
     safe = Math.min(safe + 1, 2); set('wf_safe2', String(safe));
-    lines.push('지난번에 앱이 갑자기 꺼졌어요. 이번엔 더 가벼운 모드(' + safe + '단계)로 켤게요.',
+    lines.push('지난번에 앱이 갑자기 꺼졌어요. (' + safe + '단계 기록)',
                '기록: ' + prev.split('|').filter(Boolean).slice(-6).join(' → '));
   }
   set('wf_log', '');

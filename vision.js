@@ -243,8 +243,9 @@ AI.analyze = async function (photo) {
     } catch (e) {
       console.warn('big model failed, using RVM', e); photo.alpha = null;
       step('큰AI실패');
-      PB.MATTE_OPTS.engine = 'rvm';
-      if (AI.matte === 'unsupported' && 'gpu' in navigator) { AI.mattePromise = null; await loadMatte(); }
+      // 이 사진만 예전 AI로 대신 (다음 사진은 다시 큰 AI를 시도)
+      if (AI.matte === 'unsupported' && 'gpu' in navigator) { const keep = PB.MATTE_OPTS.engine; PB.MATTE_OPTS.engine = 'rvm'; AI.mattePromise = null; await loadMatte(); PB.MATTE_OPTS.engine = keep; }
+      if (AI.loadBig && AI.big) for (const k in AI.big) AI.big[k].catch(() => { delete AI.big[k]; });
     }
   }
   if (!photo.alpha && AI.matte === 'ready') {
@@ -290,10 +291,9 @@ PB.MATTE_OPTS = { ds: 0.5, iters: 2, gaps: false, decisive: false, engine: 'rvm'
 PB.IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 (function () {
   const q = new URLSearchParams(location.search).get('engine');
-  // 갤럭시·컴퓨터: 큰 AI(ormbg)+RVM+MediaPipe 투표 → 튕기면 큰 AI만 → 그래도 튕기면 MediaPipe만
-  // 아이폰·아이패드: 메모리가 빠듯해서 큰 AI 하나만 → 튕기면 예전 AI(RVM) → 그래도 튕기면 MediaPipe만
-  const ladder = PB.IS_IOS ? ['ormbg', 'rvm', 'mp'] : ['vote', 'ormbg', 'mp'];
-  PB.MATTE_OPTS.engine = q || (!('gpu' in navigator) ? 'mp' : ladder[Math.min(SAFE, 2)]);
+  // 사용자 요청: 큰 AI는 무조건 씀 (튕긴 기록이 있어도 예전 AI로 내려가지 않음)
+  // 아이폰·아이패드: 큰 AI 하나 / 갤럭시·컴퓨터: 큰 AI+RVM+MediaPipe 투표 (튕긴 적 있으면 큰 AI 하나)
+  PB.MATTE_OPTS.engine = q || (PB.IS_IOS ? 'ormbg' : SAFE >= 1 ? 'ormbg' : 'vote');
 })();
 PB.usesBig = () => PB.MATTE_OPTS.engine === 'vote' || !!PB.BIG_MODELS[PB.MATTE_OPTS.engine];
 // ---------------------------------------------------------------- 세 AI 투표 (큰 AI · RVM · MediaPipe)
