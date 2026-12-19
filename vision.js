@@ -79,7 +79,7 @@ AI.need = function (which) {
 };
 function loadMatte() {
   if (AI.mattePromise) return AI.mattePromise;
-  if (!('gpu' in navigator) || SAFE >= 2) { AI.matte = 'unsupported'; return (AI.mattePromise = Promise.resolve()); }
+  if (!('gpu' in navigator) || SAFE >= 1) { AI.matte = 'unsupported'; return (AI.mattePromise = Promise.resolve()); }
   AI.matte = 'loading';
   step('정밀분리받는중');
   AI.mattePromise = (async () => {

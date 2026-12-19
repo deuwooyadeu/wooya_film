@@ -173,7 +173,7 @@ function cropRect(vw, vh, A) {
 
 // 찍기 전 화면 — 준비가 다 되면 저장 사진과 똑같은 과정(RVM 오려내기 → 피부 → 배경 합성 → 색감)으로 보여줌
 const live = { running: false, gen: 0, person: newCanvas(2, 2), frame: newCanvas(2, 2) };
-function startLive() { stopLive(); live.running = true; live.gen++; runLive(live.gen); }
+function startLive() { stopLive(); step('카메라화면', true); }   // 후보정 방식: 찍을 때는 카메라 화면만 보여줌
 function stopLive() {
   live.running = false;
   viewport.classList.remove('live-on');
@@ -327,7 +327,6 @@ $('#btn-start').addEventListener('click', async () => {
   state.seed = Math.floor(Math.random() * 1e9);
   state.titleEdited = false;
   state.photos = [];
-  AI.load();
   await goPick();
 });
 // 찍기 전에 프레임 고르기 (실제 포토부스처럼) — 사람 자리는 회색 실루엣으로
@@ -443,12 +442,7 @@ async function shoot() {
   const photo = { raw, t: performance.now() };
   state.photos[state.idx] = photo;
   photo.url = raw.toDataURL('image/jpeg', 0.8);
-  renderShot();
-  $('#processing').hidden = false;
-  await nextFrame();
-  if (AI.state === 'ready') await AI.analyze(photo);
-  photo.url = previewUrl(photo);
-  $('#processing').hidden = true;
+  step('찰칵' + (state.idx + 1));
   state.busy = false;
   $('#btn-shutter').disabled = false;
   renderShot();
@@ -504,9 +498,19 @@ async function goTone() {
   stopCamera();
   const need = state.photos.filter((p) => !p.analyzed);
   if (need.length && AI.state !== 'error') {
-    setBusy(true, 'AI가 배경과 얼굴을\n다듬는 중이에요…');
+    const first = AI.state !== 'ready';
+    setBusy(true, first ? 'AI를 준비하는 중이에요…\n(처음 한 번은 1분쯤 걸려요)' : 'AI를 준비하는 중이에요…');
+    await sleep(300);   // 카메라가 쓰던 메모리가 비워질 시간
     await AI.load();
-    for (const p of need) await AI.analyze(p);
+    if (AI.matte === 'loading') await Promise.race([AI.mattePromise, sleep(90000)]);
+    step('보정시작');
+    for (let k = 0; k < need.length; k++) {
+      setBusy(true, need.length > 1 ? `사진 ${k + 1} / ${need.length}\n보정하는 중이에요…` : '사진을 보정하는 중이에요…');
+      await nextFrame();
+      await AI.analyze(need[k]);
+      step('보정' + (k + 1));
+      await sleep(60);
+    }
   }
   if (!TONES.every((t) => PB.toneReady(t.id))) {
     setBusy(true, '색감을 준비하는 중이에요…');
@@ -679,5 +683,5 @@ $('#btn-restart').addEventListener('click', () => { state.photos = []; show('scr
 buildThemeList();
 applyTheme(0);
 ensureFonts();
-setTimeout(() => { AI.load(); PB.loadTone(state.tone); }, 400);
+// AI와 색감표는 다 찍은 뒤(보정 단계)에 켜요 — 찍는 동안 폰 메모리를 비워 두려고
 })();

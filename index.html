@@ -87,7 +87,7 @@
 
     <div class="shoot-side">
       <div class="toggles">
-        <button class="bg-toggle" id="btn-bg"><span class="dot"></span><span id="bg-label">배경 바꾸기 준비 중…</span></button>
+        <button class="bg-toggle" id="btn-bg" hidden><span class="dot"></span><span id="bg-label">배경 바꾸기 준비 중…</span></button>
       </div>
       <div class="thumbs" id="thumbs"></div>
       <div class="controls">
@@ -176,10 +176,10 @@
   function get(k, d) { try { var v = localStorage.getItem(k); return v == null ? d : v; } catch (e) { return d; } }
   function set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* 무시 */ } }
   var q = new URLSearchParams(location.search);
-  if (q.has('safe')) set('wf_safe', String(Math.max(0, Math.min(3, +q.get('safe') || 0))));
-  var safe = +get('wf_safe', '0') || 0, prev = get('wf_log', '');
+  if (q.has('safe')) set('wf_safe2', String(Math.max(0, Math.min(2, +q.get('safe') || 0))));
+  var safe = +get('wf_safe2', '0') || 0, prev = get('wf_log', '');
   if (get('wf_alive', '0') === '1') {
-    safe = Math.min(safe + 1, 3); set('wf_safe', String(safe));
+    safe = Math.min(safe + 1, 2); set('wf_safe2', String(safe));
     lines.push('지난번에 앱이 갑자기 꺼졌어요. 이번엔 더 가벼운 모드(' + safe + '단계)로 켤게요.',
                '기록: ' + prev.split('|').filter(Boolean).slice(-6).join(' → '));
   }
