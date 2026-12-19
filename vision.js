@@ -271,6 +271,7 @@ AI.analyze = async function (photo) {
       });
     } catch (e) { console.warn(e); }
   }
+  if (photo.alpha && PB.BOTTOM_PRIOR) { try { PB.bottomPrior(photo); } catch (e) { console.warn('bottom prior failed', e); } }
   if (photo.alpha && PB.MATTE_OPTS && PB.MATTE_OPTS.decisive) { try { await PB.decisiveMatte(photo); } catch (e) { console.warn('decisive failed', e); } }
   if (photo.alpha && PB.MATTE_OPTS && PB.MATTE_OPTS.gaps) { try { await PB.fixGaps(photo); } catch (e) { console.warn('gap fix failed', e); } }
   if (photo.alpha && PB.REFINE.on) { try { PB.refineMatte(photo); } catch (e) { console.warn('refine failed', e); } }
@@ -285,6 +286,46 @@ AI.analyze = async function (photo) {
 // ① 경계 다듬기: 원본 사진의 밝기 경계를 참고해 반투명한 테두리만 다시 맞춤 (guided filter, He et al.)
 // ② 머리카락 사이 원래 방 색 걷어내기: Fast Multi-Level Foreground Estimation (Germer et al., pymatting 방식)
 PB.REFINE = { on: true };
+// 아래쪽 번짐 정리: 포토부스 사진은 몸이 항상 사진 아래 끝까지 이어짐.
+// 사진 아래쪽에서 또렷한 몸에 붙어 있는 '반투명하게 번진 덩어리'(흰 옷 + 밝은 벽처럼 AI가 헷갈린 곳)는 사람으로 채움
+PB.BOTTOM_PRIOR = true;
+PB.bottomPrior = function (photo) {
+  const raw = photo.raw, W = raw.width, H = raw.height, n = W * H, A = photo.alpha;
+  const mid = new Float32Array(n);
+  for (let i = 0; i < n; i++) { const a = A[i]; mid[i] = a > 0.06 && a < 0.94 ? 1 : 0; }
+  const wide = blurF(mid, W, H, W * 0.02, 2);
+  // 또렷한 몸(0.9 이상)에서 시작해서, 반투명(0.15 이상)한 곳을 따라 이어진 영역 찾기 (1/4 크기 격자에서)
+  const S4 = 4, w4 = Math.ceil(W / S4), h4 = Math.ceil(H / S4), g = new Float32Array(w4 * h4), cnt = new Float32Array(w4 * h4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const k = ((y / S4) | 0) * w4 + ((x / S4) | 0); g[k] += A[y * W + x]; cnt[k]++; }
+  for (let k = 0; k < g.length; k++) g[k] /= cnt[k] || 1;
+  const conn = new Uint8Array(w4 * h4), q = [];
+  for (let k = 0; k < g.length; k++) if (g[k] > 0.9) { conn[k] = 1; q.push(k); }
+  const y0 = Math.floor((h4 * 0.45));
+  while (q.length) {
+    const k = q.pop(), x = k % w4, y = (k / w4) | 0;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || ny < y0 || nx >= w4 || ny >= h4) continue;
+      const j = ny * w4 + nx;
+      if (!conn[j] && g[j] > 0.15) { conn[j] = 1; q.push(j); }
+    }
+  }
+  const near = new Float32Array(n);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) near[y * W + x] = conn[((y / S4) | 0) * w4 + ((x / S4) | 0)];
+  let changed = 0;
+  for (let y = Math.floor(H * 0.45); y < H; y++) {
+    const yb = smooth01(0.45, 0.8, y / H);
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      const sw = yb * smooth01(0.25, 0.55, wide[i]) * near[i];
+      if (sw <= 0) continue;
+      const t = smooth01(0.15, 0.4, A[i]), na = A[i] + (t - A[i]) * sw;
+      if (Math.abs(na - A[i]) > 0.2) changed++;
+      A[i] = na;
+    }
+  }
+  photo.bottomPx = changed;
+};
 // ---------------------------------------------------------------- 틈 찾기 (팔과 몸 사이, 손가락 사이 등)
 // RVM이 사람으로 잘못 채운 틈을, ① 두 번째 AI(MediaPipe)도 '배경'이라 하고 ② 색이 주변 원래 배경과 같을 때만 배경으로 바꿈
 PB.MATTE_OPTS = { ds: 0.5, iters: 2, gaps: false, decisive: false, engine: 'rvm' };
