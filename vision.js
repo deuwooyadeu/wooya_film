@@ -716,7 +716,7 @@ function healSpots(R, G, B, M, w, h, fw) {
 // 2) 아주 진하고 붉지 않은 점(점·모반)·안경테는 보호
 // 3) 색·밝기 층은 주변 피부로 메우고, 결 층은 옆 피부의 모공 결을 빌려 와서 → 플라스틱처럼 안 보임
 PB.SKIN_V = 3;
-PB.SKIN3 = { even: 0.6, skin: 0.35, bright: 0.35, passes: 2 };
+PB.SKIN3 = { even: 0.3, skin: 0.35, bright: 0.35, passes: 2 };   // even: 굴곡 펴기 (0.6은 얼굴이 밋밋해져서 절반으로)
 PB.HEAL2 = { dark: 0.035, red: 0.012, strength: 1, gain: 2.2 };
 function healSpots2(R, G, B, M, w, h, fw, Z) {
   const n = w * h, P = PB.HEAL2;
